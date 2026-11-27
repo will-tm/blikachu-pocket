@@ -1,0 +1,14 @@
+diff --git a/wpa_supplicant/config.h b/wpa_supplicant/config.h
+index 6102764b6..99e85ff6d 100644
+--- a/wpa_supplicant/config.h
++++ b/wpa_supplicant/config.h
+@@ -29,7 +29,9 @@
+ #define DEFAULT_P2P_INTRA_BSS 1
+ #define DEFAULT_P2P_GO_MAX_INACTIVITY (5 * 60)
+ #define DEFAULT_P2P_OPTIMIZE_LISTEN_CHAN 0
++#ifndef DEFAULT_BSS_MAX_COUNT
+ #define DEFAULT_BSS_MAX_COUNT 1000
++#endif
+ #define DEFAULT_BSS_EXPIRATION_AGE 180
+ #define DEFAULT_BSS_EXPIRATION_SCAN_COUNT 2
+ #define DEFAULT_MAX_NUM_STA 128

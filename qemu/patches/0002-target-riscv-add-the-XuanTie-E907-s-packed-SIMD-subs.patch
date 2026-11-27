@@ -1,0 +1,239 @@
+From 179c0351f33d9bf18a0a38545e880790d0f95c64 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:37:47 -0500
+Subject: [PATCH 02/11] target/riscv: add the XuanTie E907's packed-SIMD subset
+ (XTheadP)
+
+The E907 implements the RVP 0.9.x packed-SIMD/DSP instructions on the
+OP-P major opcode. Decode the ones Bouffalo Lab's RF calibration library
+uses: INSB, SWAP8, ADD64, SUB64, WEXTI, MULR64, MAXW and PKBB16. 64-bit
+operands are even/odd register pairs with the low word in the even one.
+Enabled on thead-e907 as the vendor extension xtheadp.
+---
+ target/riscv/cpu.c                         |   2 +
+ target/riscv/cpu_cfg.h                     |   3 +-
+ target/riscv/cpu_cfg_fields.h.inc          |   1 +
+ target/riscv/insn_trans/trans_xthead.c.inc | 139 +++++++++++++++++++++
+ target/riscv/xthead.decode                 |  12 ++
+ 5 files changed, 156 insertions(+), 1 deletion(-)
+
+diff --git a/target/riscv/cpu.c b/target/riscv/cpu.c
+index d3dddf1..435c04d 100644
+--- a/target/riscv/cpu.c
++++ b/target/riscv/cpu.c
+@@ -1370,6 +1370,7 @@ const RISCVCPUMultiExtConfig riscv_cpu_vendor_exts[] = {
+     MULTI_EXT_CFG_BOOL("xtheadmemidx", ext_xtheadmemidx, false),
+     MULTI_EXT_CFG_BOOL("xtheadmempair", ext_xtheadmempair, false),
+     MULTI_EXT_CFG_BOOL("xtheadsync", ext_xtheadsync, false),
++    MULTI_EXT_CFG_BOOL("xtheadp", ext_xtheadp, false),
+     MULTI_EXT_CFG_BOOL("xventanacondops", ext_XVentanaCondOps, false),
+     MULTI_EXT_CFG_BOOL("xmipscbop", ext_xmipscbop, false),
+     MULTI_EXT_CFG_BOOL("xmipscmov", ext_xmipscmov, false),
+@@ -3085,6 +3086,7 @@ static const TypeInfo riscv_cpu_type_infos[] = {
+         .cfg.ext_xtheadmemidx = true,
+         .cfg.ext_xtheadmempair = true,
+         .cfg.ext_xtheadsync = true,
++        .cfg.ext_xtheadp = true,
+         .cfg.pmp = true,
+         .cfg.mvendorid = THEAD_VENDOR_ID,
+ #ifndef CONFIG_USER_ONLY
+diff --git a/target/riscv/cpu_cfg.h b/target/riscv/cpu_cfg.h
+index cd1cba7..4d394c8 100644
+--- a/target/riscv/cpu_cfg.h
++++ b/target/riscv/cpu_cfg.h
+@@ -48,7 +48,8 @@ static inline bool has_xthead_p(const RISCVCPUConfig *cfg)
+            cfg->ext_xtheadcondmov ||
+            cfg->ext_xtheadfmemidx || cfg->ext_xtheadfmv ||
+            cfg->ext_xtheadmac || cfg->ext_xtheadmemidx ||
+-           cfg->ext_xtheadmempair || cfg->ext_xtheadsync;
++           cfg->ext_xtheadmempair || cfg->ext_xtheadp ||
++           cfg->ext_xtheadsync;
+ }
+ 
+ #define MATERIALISE_EXT_PREDICATE(ext) \
+diff --git a/target/riscv/cpu_cfg_fields.h.inc b/target/riscv/cpu_cfg_fields.h.inc
+index cd1a5ec..0e3ff8c 100644
+--- a/target/riscv/cpu_cfg_fields.h.inc
++++ b/target/riscv/cpu_cfg_fields.h.inc
+@@ -149,6 +149,7 @@ BOOL_FIELD(ext_xtheadfmv)
+ BOOL_FIELD(ext_xtheadmac)
+ BOOL_FIELD(ext_xtheadmemidx)
+ BOOL_FIELD(ext_xtheadmempair)
++BOOL_FIELD(ext_xtheadp)
+ BOOL_FIELD(ext_xtheadsync)
+ BOOL_FIELD(ext_XVentanaCondOps)
+ BOOL_FIELD(ext_xmipscbop)
+diff --git a/target/riscv/insn_trans/trans_xthead.c.inc b/target/riscv/insn_trans/trans_xthead.c.inc
+index f8b95c6..5c832f8 100644
+--- a/target/riscv/insn_trans/trans_xthead.c.inc
++++ b/target/riscv/insn_trans/trans_xthead.c.inc
+@@ -1052,3 +1052,142 @@ static bool trans_th_sync_s(DisasContext *ctx, arg_th_sync_s *a)
+     /* This instruction has the same behaviour like th.sync. */
+     return trans_th_sync(ctx, a);
+ }
++
++/* XTheadP (RVP 0.9.x subset), RV32 only. */
++
++#define REQUIRE_XTHEADP(ctx) do {                \
++    if (!ctx->cfg_ptr->ext_xtheadp || get_xl(ctx) != MXL_RV32) { \
++        return false;                            \
++    }                                            \
++} while (0)
++
++/* A 64-bit operand in the register pair n (even), n + 1. */
++static TCGv_i64 th_get_pair(DisasContext *ctx, int n)
++{
++    TCGv_i64 v = tcg_temp_new_i64();
++
++    if ((n & 1) == 0) {
++        tcg_gen_concat_tl_i64(v, get_gpr(ctx, n, EXT_NONE),
++                              get_gpr(ctx, n + 1, EXT_NONE));
++    } else {
++        tcg_gen_movi_i64(v, 0);
++    }
++    return v;
++}
++
++static bool th_set_pair(DisasContext *ctx, int n, TCGv_i64 v)
++{
++    TCGv lo = tcg_temp_new(), hi = tcg_temp_new();
++
++    if (n & 1) {
++        return false;
++    }
++    tcg_gen_extr_i64_tl(lo, hi, v);
++    gen_set_gpr(ctx, n, lo);
++    gen_set_gpr(ctx, n + 1, hi);
++    return true;
++}
++
++/* th.insb rd, rs1, imm: rd.B[imm] = rs1.B[0] */
++static bool trans_th_insb(DisasContext *ctx, arg_th_pimm *a)
++{
++    TCGv dst = dest_gpr(ctx, a->rd);
++
++    REQUIRE_XTHEADP(ctx);
++    tcg_gen_deposit_tl(dst, get_gpr(ctx, a->rd, EXT_NONE),
++                       get_gpr(ctx, a->rs1, EXT_NONE), a->imm * 8, 8);
++    gen_set_gpr(ctx, a->rd, dst);
++    return true;
++}
++
++/* th.swap8 rd, rs1: swap the bytes of each halfword */
++static bool trans_th_swap8(DisasContext *ctx, arg_th_swap8 *a)
++{
++    TCGv src = get_gpr(ctx, a->rs1, EXT_NONE);
++    TCGv dst = dest_gpr(ctx, a->rd), t = tcg_temp_new();
++
++    REQUIRE_XTHEADP(ctx);
++    tcg_gen_shli_tl(t, src, 8);
++    tcg_gen_andi_tl(t, t, 0xff00ff00);
++    tcg_gen_shri_tl(dst, src, 8);
++    tcg_gen_andi_tl(dst, dst, 0x00ff00ff);
++    tcg_gen_or_tl(dst, dst, t);
++    gen_set_gpr(ctx, a->rd, dst);
++    return true;
++}
++
++static bool gen_th_pair_op(DisasContext *ctx, arg_r *a,
++                           void (*op)(TCGv_i64, TCGv_i64, TCGv_i64))
++{
++    TCGv_i64 x = th_get_pair(ctx, a->rs1), y = th_get_pair(ctx, a->rs2);
++
++    REQUIRE_XTHEADP(ctx);
++    if ((a->rs1 | a->rs2) & 1) {
++        return false;
++    }
++    op(x, x, y);
++    return th_set_pair(ctx, a->rd, x);
++}
++
++/* th.add64 / th.sub64: 64-bit add/subtract on register pairs */
++static bool trans_th_add64(DisasContext *ctx, arg_th_add64 *a)
++{
++    return gen_th_pair_op(ctx, a, tcg_gen_add_i64);
++}
++
++static bool trans_th_sub64(DisasContext *ctx, arg_th_sub64 *a)
++{
++    return gen_th_pair_op(ctx, a, tcg_gen_sub_i64);
++}
++
++/* th.wexti rd, rs1, imm: rd = (pair rs1 >> imm)[31:0] */
++static bool trans_th_wexti(DisasContext *ctx, arg_th_pimm *a)
++{
++    TCGv_i64 v = th_get_pair(ctx, a->rs1);
++    TCGv dst = dest_gpr(ctx, a->rd);
++
++    REQUIRE_XTHEADP(ctx);
++    if (a->rs1 & 1) {
++        return false;
++    }
++    tcg_gen_shri_i64(v, v, a->imm);
++    tcg_gen_extrl_i64_i32(dst, v);
++    gen_set_gpr(ctx, a->rd, dst);
++    return true;
++}
++
++/* th.mulr64 rd, rs1, rs2: pair rd = (u32)rs1 * (u32)rs2 */
++static bool trans_th_mulr64(DisasContext *ctx, arg_th_mulr64 *a)
++{
++    TCGv_i64 x = tcg_temp_new_i64(), y = tcg_temp_new_i64();
++
++    REQUIRE_XTHEADP(ctx);
++    tcg_gen_extu_tl_i64(x, get_gpr(ctx, a->rs1, EXT_NONE));
++    tcg_gen_extu_tl_i64(y, get_gpr(ctx, a->rs2, EXT_NONE));
++    tcg_gen_mul_i64(x, x, y);
++    return th_set_pair(ctx, a->rd, x);
++}
++
++/* th.maxw rd, rs1, rs2: signed 32-bit maximum */
++static bool trans_th_maxw(DisasContext *ctx, arg_th_maxw *a)
++{
++    TCGv dst = dest_gpr(ctx, a->rd);
++
++    REQUIRE_XTHEADP(ctx);
++    tcg_gen_smax_tl(dst, get_gpr(ctx, a->rs1, EXT_SIGN),
++                    get_gpr(ctx, a->rs2, EXT_SIGN));
++    gen_set_gpr(ctx, a->rd, dst);
++    return true;
++}
++
++/* th.pkbb16 rd, rs1, rs2: rd = rs1[15:0] << 16 | rs2[15:0] */
++static bool trans_th_pkbb16(DisasContext *ctx, arg_th_pkbb16 *a)
++{
++    TCGv dst = dest_gpr(ctx, a->rd);
++
++    REQUIRE_XTHEADP(ctx);
++    tcg_gen_deposit_tl(dst, get_gpr(ctx, a->rs2, EXT_NONE),
++                       get_gpr(ctx, a->rs1, EXT_NONE), 16, 16);
++    gen_set_gpr(ctx, a->rd, dst);
++    return true;
++}
+diff --git a/target/riscv/xthead.decode b/target/riscv/xthead.decode
+index d1d104b..f5c2ee1 100644
+--- a/target/riscv/xthead.decode
++++ b/target/riscv/xthead.decode
+@@ -30,6 +30,7 @@
+ &th_pair   rd1 rs rd2 sh2
+ &th_memidx rd rs1 rs2 imm2
+ &th_meminc rd rs1 imm5 imm2
++&th_pimm   rd rs1 imm
+ 
+ # Formats
+ @sfence_vm  ....... ..... .....   ... ..... ....... %rs1
+@@ -183,3 +184,14 @@ th_sync          0000000 11000 00000 000 00000 0001011
+ th_sync_i        0000000 11010 00000 000 00000 0001011
+ th_sync_is       0000000 11011 00000 000 00000 0001011
+ th_sync_s        0000000 11001 00000 000 00000 0001011
++
++# XTheadP: the RVP 0.9.x packed-SIMD/DSP instructions the E907 implements
++# (OP-P major opcode). Register pairs are even/odd, low word in the even one.
++th_insb          1010110 000 imm:2 ..... 000 ..... 1110111 &th_pimm %rs1 %rd
++th_swap8         1010110 11000 ..... 000 ..... 1110111 @r2
++th_add64         1100000 ..... ..... 001 ..... 1110111 @r
++th_sub64         1100001 ..... ..... 001 ..... 1110111 @r
++th_wexti         1101111 imm:5 ..... 000 ..... 1110111 &th_pimm %rs1 %rd
++th_mulr64        1111000 ..... ..... 001 ..... 1110111 @r
++th_maxw          1111001 ..... ..... 000 ..... 1110111 @r
++th_pkbb16        0000111 ..... ..... 001 ..... 1110111 @r

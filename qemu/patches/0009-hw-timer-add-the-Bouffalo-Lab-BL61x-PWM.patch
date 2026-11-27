@@ -1,0 +1,266 @@
+From 3153a6dbf2552e7bd6a6b820e5d1a4439fbce43b Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:51:48 -0500
+Subject: [PATCH 09/11] hw/timer: add the Bouffalo Lab BL61x PWM
+
+PWM v2, one 4-channel group: STS_STOP follows STOP_EN, a running and
+enabled channel's duty cycle is (THREH - THREL) / PERIOD, given in per
+mille by the properties duty0..duty3. The optional "audio" chardev gets
+one channel's duty cycle sampled at 20 kHz as unsigned bytes: what a
+buzzer driven with PCM through its duty cycle plays.
+---
+ hw/timer/Kconfig     |   3 +
+ hw/timer/bflb_pwm.c  | 223 +++++++++++++++++++++++++++++++++++++++++++
+ hw/timer/meson.build |   1 +
+ 3 files changed, 227 insertions(+)
+ create mode 100644 hw/timer/bflb_pwm.c
+
+diff --git a/hw/timer/Kconfig b/hw/timer/Kconfig
+index b3d823c..de80f9a 100644
+--- a/hw/timer/Kconfig
++++ b/hw/timer/Kconfig
+@@ -65,3 +65,6 @@ config STELLARIS_GPTM
+ 
+ config AVR_TIMER16
+     bool
++
++config BFLB_PWM
++    bool
+diff --git a/hw/timer/bflb_pwm.c b/hw/timer/bflb_pwm.c
+new file mode 100644
+index 0000000..e1638eb
+--- /dev/null
++++ b/hw/timer/bflb_pwm.c
+@@ -0,0 +1,223 @@
++/*
++ * Bouffalo Lab BL61x PWM (PWM v2, one 4-channel group).
++ *
++ * The group stops when STOP_EN is set (STS_STOP follows at once). A
++ * running, enabled channel's duty cycle is (THREH - THREL) / PERIOD; the
++ * properties duty0..duty3 give it in per mille.
++ *
++ * The "audio" chardev receives the duty cycle of one channel (the "audio-
++ * channel" property) sampled at 20 kHz, one unsigned byte per sample
++ * (0 = 0 %, 255 = 100 %): what a buzzer on that output, driven with PCM
++ * through its duty cycle, plays.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "chardev/char-fe.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "migration/vmstate.h"
++
++#define TYPE_BFLB_PWM "bflb.pwm"
++OBJECT_DECLARE_SIMPLE_TYPE(BflbPwmState, BFLB_PWM)
++
++#define PWM_REGS        0x100
++#define R_CONFIG0       (0x40 / 4)
++#define R_CONFIG1       (0x44 / 4)
++#define R_PERIOD        (0x48 / 4)
++#define R_CH0_THRE      (0x50 / 4)
++
++#define CFG0_STOP_EN    BIT(27)
++#define CFG0_STS_STOP   BIT(29)
++#define CFG1_PEN(ch)    BIT(4 * (ch))
++
++#define AUDIO_RATE      20000
++#define AUDIO_FLUSH_NS  (20 * SCALE_MS)
++#define AUDIO_MAX_SAMPLES (AUDIO_RATE / 10)
++
++struct BflbPwmState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mmio;
++    CharFrontend audio;
++    QEMUTimer *audio_timer;
++    uint32_t audio_channel;
++    uint32_t regs[PWM_REGS / 4];
++    int64_t audio_next_ns;     /* time of the next sample to emit */
++    uint8_t audio_level;       /* sample value since the last change */
++};
++
++static unsigned pwm_duty_permille(BflbPwmState *s, int ch)
++{
++    uint32_t period = s->regs[R_PERIOD] & 0xffff;
++    uint32_t thre = s->regs[R_CH0_THRE + ch];
++    uint32_t lo = thre & 0xffff, hi = thre >> 16;
++
++    if ((s->regs[R_CONFIG0] & CFG0_STOP_EN) || !(s->regs[R_CONFIG1] & CFG1_PEN(ch)) ||
++        !period || hi <= lo) {
++        return 0;
++    }
++    return MIN(1000u, (hi - lo) * 1000u / period);
++}
++
++/* Emit samples up to now at the level held since the last change. */
++static void pwm_audio_flush(BflbPwmState *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t step = NANOSECONDS_PER_SECOND / AUDIO_RATE;
++    uint8_t buf[256];
++    int64_t n = (now - s->audio_next_ns) / step;
++
++    if (n <= 0) {
++        return;
++    }
++    /* After a long gap (paused or idle), keep only the recent past. */
++    if (n > AUDIO_MAX_SAMPLES) {
++        s->audio_next_ns += (n - AUDIO_MAX_SAMPLES) * step;
++        n = AUDIO_MAX_SAMPLES;
++    }
++    s->audio_next_ns += n * step;
++    if (!qemu_chr_fe_backend_connected(&s->audio)) {
++        return;
++    }
++    memset(buf, s->audio_level, sizeof(buf));
++    while (n > 0) {
++        int chunk = MIN(n, (int64_t)sizeof(buf));
++
++        qemu_chr_fe_write(&s->audio, buf, chunk);
++        n -= chunk;
++    }
++}
++
++static void pwm_audio_update(BflbPwmState *s)
++{
++    pwm_audio_flush(s);
++    s->audio_level = pwm_duty_permille(s, s->audio_channel) * 255 / 1000;
++}
++
++static void pwm_audio_tick(void *opaque)
++{
++    BflbPwmState *s = opaque;
++
++    pwm_audio_flush(s);
++    timer_mod(s->audio_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + AUDIO_FLUSH_NS);
++}
++
++static uint64_t pwm_read(void *opaque, hwaddr addr, unsigned size)
++{
++    BflbPwmState *s = opaque;
++    uint32_t val = s->regs[addr / 4];
++
++    if (addr / 4 == R_CONFIG0) {
++        val = (val & ~CFG0_STS_STOP) | ((val & CFG0_STOP_EN) ? CFG0_STS_STOP : 0);
++    }
++    return val;
++}
++
++static void pwm_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    BflbPwmState *s = opaque;
++
++    s->regs[addr / 4] = val;
++    pwm_audio_update(s);
++}
++
++static const MemoryRegionOps pwm_ops = {
++    .read = pwm_read,
++    .write = pwm_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void pwm_get_duty(Object *obj, Visitor *v, const char *name,
++                         void *opaque, Error **errp)
++{
++    uint32_t duty = pwm_duty_permille(BFLB_PWM(obj), (intptr_t)opaque);
++
++    visit_type_uint32(v, name, &duty, errp);
++}
++
++static void pwm_init(Object *obj)
++{
++    for (intptr_t ch = 0; ch < 4; ch++) {
++        g_autofree char *name = g_strdup_printf("duty%d", (int)ch);
++
++        object_property_add(obj, name, "uint32", pwm_get_duty, NULL, NULL,
++                            (void *)ch);
++    }
++}
++
++static void pwm_realize(DeviceState *dev, Error **errp)
++{
++    BflbPwmState *s = BFLB_PWM(dev);
++
++    if (s->audio_channel > 3) {
++        error_setg(errp, "audio-channel must be 0..3");
++        return;
++    }
++    memory_region_init_io(&s->mmio, OBJECT(dev), &pwm_ops, s, TYPE_BFLB_PWM,
++                          PWM_REGS);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mmio);
++    s->audio_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pwm_audio_tick, s);
++}
++
++static void pwm_reset(DeviceState *dev)
++{
++    BflbPwmState *s = BFLB_PWM(dev);
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->audio_level = 0;
++    s->audio_next_ns = now;
++    timer_mod(s->audio_timer, now + AUDIO_FLUSH_NS);
++}
++
++static const Property pwm_properties[] = {
++    DEFINE_PROP_CHR("audio", BflbPwmState, audio),
++    DEFINE_PROP_UINT32("audio-channel", BflbPwmState, audio_channel, 2),
++};
++
++static const VMStateDescription vmstate_pwm = {
++    .name = TYPE_BFLB_PWM,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, BflbPwmState, PWM_REGS / 4),
++        VMSTATE_INT64(audio_next_ns, BflbPwmState),
++        VMSTATE_UINT8(audio_level, BflbPwmState),
++        VMSTATE_TIMER_PTR(audio_timer, BflbPwmState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void pwm_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = pwm_realize;
++    device_class_set_legacy_reset(dc, pwm_reset);
++    device_class_set_props(dc, pwm_properties);
++    dc->vmsd = &vmstate_pwm;
++}
++
++static const TypeInfo pwm_info = {
++    .name = TYPE_BFLB_PWM,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(BflbPwmState),
++    .instance_init = pwm_init,
++    .class_init = pwm_class_init,
++};
++
++static void pwm_register_types(void)
++{
++    type_register_static(&pwm_info);
++}
++
++type_init(pwm_register_types)
+diff --git a/hw/timer/meson.build b/hw/timer/meson.build
+index 178321c..fdf285f 100644
+--- a/hw/timer/meson.build
++++ b/hw/timer/meson.build
+@@ -34,3 +34,4 @@ specific_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_timer.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_PWM', if_true: files('sifive_pwm.c'))
+ 
+ specific_ss.add(when: 'CONFIG_AVR_TIMER16', if_true: files('avr_timer16.c'))
++system_ss.add(when: 'CONFIG_BFLB_PWM', if_true: files('bflb_pwm.c'))

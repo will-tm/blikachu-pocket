@@ -1,0 +1,172 @@
+diff --git a/gba_memory.c b/gba_memory.c
+index 924e300..25aa75c 100644
+--- a/gba_memory.c
++++ b/gba_memory.c
+@@ -436,6 +436,17 @@ u32 gamepak_sticky_bit[1024/32];
+ #define gamepak_sb_test(idx) \
+  (gamepak_sticky_bit[((unsigned)(idx)) >> 5] & (1u << (((unsigned)(idx)) & 31)))
+ 
++// A frontend-owned ROM image (retro_game_info.data) mapped in place. Page 0
++// is copied to RAM: the GPIO registers are mirrored into it.
++bool gamepak_rom_in_place;
++static u8 *gamepak_rom_page0;
++static u32 gamepak_rom_mib;
++
++void gpsp_set_rom_in_place(bool enable)
++{
++  gamepak_rom_in_place = enable;
++}
++
+ // This is global so that it can be kept open for large ROMs to swap
+ // pages from, so there's no slowdown with opening and closing the file
+ // a lot.
+@@ -2826,6 +2837,11 @@ void init_gamepak_buffer(void)
+ {
+   // Allocate 1 MiB blocks up to the frontend's limit.
+   gamepak_buffer_count = 0;
++  if (gamepak_rom_in_place)
++  {
++    reset_gamepak_slots();
++    return;
++  }
+   while (gamepak_buffer_count < gamepak_buffer_limit)
+   {
+     void *ptr = malloc(gamepak_buffer_blocksize);
+@@ -2863,7 +2879,7 @@ static void fit_gamepak_buffer(u32 rom_bytes)
+ 
+ bool gamepak_must_swap(void)
+ {
+-  if (gamepak_mini_materialized)
++  if (gamepak_mini_materialized || gamepak_rom_mib)
+     return false;
+ 
+   // Returns whether the current gamepak buffer is not big enough to hold
+@@ -2963,6 +2979,10 @@ void memory_term(void)
+     gamepak_mini_rom = NULL;
+   }
+   gamepak_mini_materialized = false;
++
++  free(gamepak_rom_page0);
++  gamepak_rom_page0 = NULL;
++  gamepak_rom_mib = 0;
+ }
+ 
+ bool memory_check_savestate(const u8 *src)
+@@ -3350,6 +3370,42 @@ static s32 load_gamepak_raw(const char *name)
+   return -1;
+ }
+ 
++static s32 load_gamepak_mem(const struct retro_game_info *info)
++{
++  const u8 *data = info ? (const u8 *)info->data : NULL;
++  u32 size = info ? (u32)info->size : 0;
++  u32 rom_blocks, i;
++
++  if (!data || size < 0xC0 || size > 0x2000000)
++    return -1;
++
++  free(gamepak_rom_page0);
++  gamepak_rom_page0 = (u8 *)malloc(32 * 1024);
++  if (!gamepak_rom_page0)
++    return -1;
++  memset(gamepak_rom_page0, 0xFF, 32 * 1024);
++  memcpy(gamepak_rom_page0, data, size < 32 * 1024 ? size : 32 * 1024);
++
++  // Header and signature scans read whole 1 MiB blocks.
++  rom_blocks = (size + 0x7FFF) >> 15;
++  gamepak_rom_mib = (size + gamepak_buffer_blocksize - 1) /
++                    gamepak_buffer_blocksize;
++  for (i = 0; i < gamepak_rom_mib; i++)
++    gamepak_buffers[i] = (u8 *)data + i * gamepak_buffer_blocksize;
++
++  gamepak_size = rom_blocks << 15;
++  gamepak_file_blocks = rom_blocks;
++  gamepak_mirror_1m = false;
++  gamepak_mini_materialized = false;
++
++  map_null(read, 0x8000000, 0xD000000);
++  reset_gamepak_slots();
++  for (i = 0; i < rom_blocks; i++)
++    map_rom_entry(read, i, i ? (u8 *)data + i * 32 * 1024 : gamepak_rom_page0,
++                  rom_blocks);
++  return 0;
++}
++
+ static bool rom_has_signature(const u8 *rom, u32 rom_size, const char *sig)
+ {
+   u32 i;
+@@ -3433,7 +3489,8 @@ static void detect_backup_subcircuit(const u8 *rom, u32 rom_size)
+   if (!has_eeprom && !has_sram && !has_flash1m && !has_flash5)
+   {
+     struct rom_scan_result scan = rom_scan_signatures(gamepak_file_large,
+-        gamepak_buffers, gamepak_buffer_count, gamepak_buffer_blocksize);
++        gamepak_buffers, gamepak_rom_mib ? gamepak_rom_mib : gamepak_buffer_count,
++        gamepak_buffer_blocksize);
+     file_sigs = scan.signatures;
+     if (scan.status != ROM_SCAN_OK)
+     {
+@@ -3494,7 +3551,7 @@ u32 load_gamepak(const struct retro_game_info* info, const char *name,
+    rumble_enabled = false;
+    memset(gpio_regs, 0, sizeof(gpio_regs));
+ 
+-   if (load_gamepak_raw(name))
++   if (gamepak_rom_in_place ? load_gamepak_mem(info) : load_gamepak_raw(name))
+       return -1;
+ 
+    gamepak_header_nonstandard =
+diff --git a/gba_memory.h b/gba_memory.h
+index 1582be5..3a9a930 100644
+--- a/gba_memory.h
++++ b/gba_memory.h
+@@ -317,6 +317,7 @@ extern u8 ws_cyc_nseq[16][2];
+ 
+ extern u32 gamepak_size;
+ extern u32 gamepak_buffer_count;
++extern bool gamepak_rom_in_place;
+ extern bool gamepak_mini_materialized;
+ extern bool gamepak_header_nonstandard;
+ extern char gamepak_code[5];
+diff --git a/gba_rom_scan.c b/gba_rom_scan.c
+index eb167e6..2011e30 100644
+--- a/gba_rom_scan.c
++++ b/gba_rom_scan.c
+@@ -80,7 +80,9 @@ struct rom_scan_result rom_scan_signatures(RFILE *file,
+ {
+   struct rom_scan_state scan = {0};
+   struct rom_scan_result result = {0, ROM_SCAN_OK};
+-  int64_t file_size = filestream_get_size(file);
++  /* Without a file the blocks hold the whole ROM. */
++  int64_t file_size = file ? filestream_get_size(file) :
++      (int64_t)block_count * block_size;
+   uint32_t i, size, chunk_size;
+   uint8_t *chunk = NULL;
+ 
+diff --git a/include/gpsp_memory.h b/include/gpsp_memory.h
+index 22b1428..e80fc85 100644
+--- a/include/gpsp_memory.h
++++ b/include/gpsp_memory.h
+@@ -17,6 +17,11 @@ extern "C" {
+  * buffers are allocated or the limit is outside 1..ROM_BUFFER_SIZE. */
+ bool gpsp_set_rom_buffer_limit(unsigned mib);
+ 
++/* Map retro_game_info.data in place instead of reading the file into ROM
++ * buffers. The bytes must stay readable until the game is unloaded. Set
++ * before retro_init(). */
++void gpsp_set_rom_in_place(bool enable);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 83aac1c..21bd755 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -1478,7 +1478,7 @@ bool retro_load_game(const struct retro_game_info* info)
+     * leave none of them allocated.  load_gamepak() reads the cartridge
+     * header straight out of gamepak_buffers[0], so there is no way to
+     * proceed from here without dereferencing NULL. */
+-   if (!gamepak_buffer_count)
++   if (!gamepak_buffer_count && !gamepak_rom_in_place)
+    {
+       error_msg("Not enough memory to allocate the ROM buffer.");
+       return false;

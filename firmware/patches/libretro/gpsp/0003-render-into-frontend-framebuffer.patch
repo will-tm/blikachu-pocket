@@ -1,0 +1,73 @@
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 21bd755..5621f5b 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -13,6 +13,7 @@
+ #include "libretro_core_options.h"
+ 
+ #include "../gba_memory.h"
++#include "gpsp_screen.h"
+ #include "../gba_cc_lut.h"
+ 
+ #if defined(GPSP_BENCHMARK)
+@@ -702,6 +703,35 @@ static void audio_run(void)
+    }
+ }
+ 
++/* The core's own screen buffer; frames render into the frontend's
++ * framebuffer instead whenever it offers a compatible one. */
++static u16 *core_screen_pixels;
++
++static void select_screen_buffer(void)
++{
++   struct retro_framebuffer fb = {0};
++
++   if (!core_screen_pixels)
++      core_screen_pixels = gba_screen_pixels;
++   fb.width = GBA_SCREEN_WIDTH;
++   fb.height = GBA_SCREEN_HEIGHT + 1; /* the renderer may touch one more row */
++   fb.access_flags = RETRO_MEMORY_ACCESS_WRITE;
++   if (!skip_next_frame && !video_post_process &&
++       environ_cb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, &fb) &&
++       fb.data && fb.format == RETRO_PIXEL_FORMAT_RGB565 &&
++       fb.pitch == GBA_SCREEN_PITCH * 2)
++      gpsp_screen_set_buffer((u16 *)fb.data);
++   else
++      gpsp_screen_set_buffer(core_screen_pixels);
++}
++
++static void restore_screen_buffer(void)
++{
++   if (core_screen_pixels)
++      gpsp_screen_set_buffer(core_screen_pixels);
++   core_screen_pixels = NULL;
++}
++
+ static void video_run(void)
+ {
+    u16 *gba_screen_pixels_buf = gba_screen_pixels;
+@@ -976,6 +1006,7 @@ void retro_init(void)
+ 
+ void retro_deinit(void)
+ {
++   restore_screen_buffer();
+ #if defined(GPSP_RV32_JIT)
+    gpsp_rv32_block_deinit();
+ #endif
+@@ -1591,6 +1622,7 @@ bool retro_load_game_special(unsigned game_type,
+ 
+ void retro_unload_game(void)
+ {
++   restore_screen_buffer();
+ #if defined(GPSP_RV32_JIT)
+    gpsp_rv32_block_deinit();
+ #endif
+@@ -1716,6 +1748,8 @@ void retro_run(void)
+       update_audio_latency = false;
+    }
+ 
++   select_screen_buffer();
++
+    /* This runs just a frame */
+ #if defined(GPSP_BENCHMARK)
+    phase_start_us = perf_cb.get_time_usec();

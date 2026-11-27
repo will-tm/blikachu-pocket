@@ -1,0 +1,35 @@
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -1137,6 +1137,31 @@
+    reset_gba();
+ }
+ 
++/* Save-state scratch may reuse executable-cache memory at a frame boundary.
++ * Guest state is held in ordinary RAM and is independent of these caches. */
++bool gpsp_state_suspend_jit(void)
++{
++#if defined(GPSP_RV32_JIT)
++   if (gpsp_rv32_rom_arena.count)
++   {
++      gpsp_rv32_block_deinit();
++      return true;
++   }
++#endif
++   return false;
++}
++
++void gpsp_state_resume_jit(void)
++{
++#if defined(GPSP_RV32_JIT)
++   if (gpsp_rv32_block_init())
++   {
++      init_dynarec_caches();
++      init_emitter(gamepak_must_swap());
++   }
++#endif
++}
++
+ size_t retro_serialize_size(void)
+ {
+    return GBA_STATE_MEM_SIZE;

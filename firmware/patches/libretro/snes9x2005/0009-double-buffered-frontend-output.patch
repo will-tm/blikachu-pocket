@@ -1,0 +1,70 @@
+--- a/libretro.c
++++ b/libretro.c
+@@ -259,16 +259,16 @@
+    safety = 0x80;
+    GFX.Screen_buffer = (uint8_t *) linearMemAlign(GFX.Pitch * h + safety, 0x80);
+ #else
++   GFX.Screen_buffer = (uint8_t *) malloc(GFX.Pitch * h + safety);
++#endif
+ #ifdef SNES_READONLY_ROM
+-   /* A stopped renderer can lend its screen allocation to serialization. */
++   /* The subscreen is core-private even when the main screen is published. */
+    size_t screen_bytes = GFX.Pitch * h + safety;
+    size_t state_bytes = retro_serialize_size();
+-   GFX.Screen_buffer = (uint8_t *) malloc(screen_bytes > state_bytes ? screen_bytes : state_bytes);
++   GFX.SubScreen_buffer = (uint8_t *) malloc(screen_bytes > state_bytes ? screen_bytes : state_bytes);
+ #else
+-   GFX.Screen_buffer = (uint8_t *) malloc(GFX.Pitch * h + safety);
+-#endif
+-#endif
+    GFX.SubScreen_buffer = (uint8_t *) malloc(GFX.Pitch * h + safety);
++#endif
+    GFX.ZBuffer_buffer = (uint8_t *) malloc((GFX.Pitch >> 1) * h + safety);
+    GFX.SubZBuffer_buffer = (uint8_t *) malloc((GFX.Pitch >> 1) * h + safety);
+ 
+@@ -291,7 +291,23 @@
+ #ifdef SNES_READONLY_ROM
+ void *lr_snes9x2005_state_scratch(size_t size)
+ {
+-   return size <= retro_serialize_size() ? GFX.Screen_buffer : NULL;
++   return size <= retro_serialize_size() ? GFX.SubScreen_buffer : NULL;
++}
++
++/* Transfer the existing main screen allocation to the frontend, preserving
++ * its guard bytes and the full pitch needed by hi-res/interlaced modes. */
++void *lr_snes9x2005_detach_screen(struct retro_framebuffer *fb)
++{
++   void *allocation = GFX.Screen_buffer;
++   if (!allocation)
++      return NULL;
++   fb->data = GFX.Screen;
++   fb->width = IMAGE_WIDTH;
++   fb->height = IMAGE_HEIGHT;
++   fb->pitch = GFX.RealPitch;
++   fb->format = RETRO_PIXEL_FORMAT_RGB565;
++   GFX.Screen_buffer = NULL;
++   return allocation;
+ }
+ #endif
+ 
+@@ -763,6 +779,20 @@
+       update_audio_latency = false;
+    }
+ 
++#ifdef SNES_READONLY_ROM
++   if (IPPU.RenderThisFrame && !GFX.Screen_buffer)
++   {
++      struct retro_framebuffer fb = {
++         .width = IMAGE_WIDTH, .height = IMAGE_HEIGHT,
++         .access_flags = RETRO_MEMORY_ACCESS_WRITE
++      };
++      if (environ_cb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, &fb) &&
++          fb.data && fb.pitch == GFX.RealPitch && fb.format == RETRO_PIXEL_FORMAT_RGB565)
++         GFX.Screen = (uint8_t *)fb.data;
++      else
++         IPPU.RenderThisFrame = false;
++   }
++#endif
+    poll_cb();
+ 
+    RETRO_PERFORMANCE_INIT(S9xMainLoop_func);

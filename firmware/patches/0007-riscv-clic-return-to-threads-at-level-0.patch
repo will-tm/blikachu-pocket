@@ -1,0 +1,27 @@
+diff --git a/arch/riscv/core/isr.S b/arch/riscv/core/isr.S
+index bd41640bbcd..964098578ef 100644
+--- a/arch/riscv/core/isr.S
++++ b/arch/riscv/core/isr.S
+@@ -935,6 +935,22 @@ fp_trap_exit:
+ #ifdef CONFIG_CLIC_SUPPORT_INTERRUPT_LEVEL
+ 	/* Restore RV_CAUSE register for previous interrupt level. */
+ 	lr t1, __struct_arch_esf_mcause_OFFSET(sp)
++	/*
++	 * Threads run at interrupt level 0. The ECLIC restores mintstatus.MIL
++	 * from mcause.MPIL on mret only when mcause.INTERRUPT is set, and the
++	 * mnxti loop leaves MIL at the highest level. A thread resumed from an
++	 * exception frame (every switch goes through ecall) would otherwise
++	 * keep that level and mask every interrupt until it blocks. Unless
++	 * returning into a nested interrupt, return as an interrupt from
++	 * level 0.
++	 */
++	lw t3, ___cpu_t_nested_OFFSET(s0)
++	bnez t3, 1f
++	li t3, ~0x00ff0000
++	and t1, t1, t3
++	li t3, 0x80000000
++	or t1, t1, t3
++1:
+ 	csrw RV_CAUSE, t1
+ #endif /* CONFIG_CLIC_SUPPORT_INTERRUPT_LEVEL */
+ 

@@ -1,0 +1,22 @@
+#include "partitions.dtsi"
+/ {
+	chosen {
+		zephyr,code-partition = &slot0_partition;
+	};
+};
+
+&clk_aupll {
+	top-frequency = <DT_FREQ_M(480)>;
+};
+
+&cpu0 {
+	clock-frequency = <DT_FREQ_M(480)>;
+};
+
+&clk_bclk {
+	divider = <6>;
+};
+
+&reg_soc {
+	regulator-init-microvolt = <1250000>;
+};

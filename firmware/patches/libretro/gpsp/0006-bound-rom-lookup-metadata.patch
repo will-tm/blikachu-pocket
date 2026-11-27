@@ -1,0 +1,63 @@
+diff --git a/cpu_threaded.c b/cpu_threaded.c
+--- a/cpu_threaded.c
++++ b/cpu_threaded.c
+@@ -3617,7 +3617,7 @@
+ #if !RV32_ROM_SIDE_ENTRIES
+ #error "Flow guard elision needs packed ROM entry metadata"
+ #endif
+-enum { RV32_ROM_SIDE_ENTRY_MAX = 16384 };
++enum { RV32_ROM_SIDE_ENTRY_MAX = 4096 };
+ 
+ #if defined(GPSP_BENCHMARK)
+ u64 rv32_rom_cache_discarded_bytes;
+@@ -3715,7 +3715,7 @@
+ 
+ static bool rv32_rom_entry_grow(void)
+ {
+-  u32 capacity = rv32_rom_entry_capacity ? rv32_rom_entry_capacity * 2 : 1024;
++  u32 capacity = rv32_rom_entry_capacity ? rv32_rom_entry_capacity * 2 : 32768;
+   rv32_entry_type *entries = (rv32_entry_type *)calloc(capacity,
+       sizeof(*entries));
+   if (!entries)
+@@ -5485,19 +5485,22 @@
+   if (thumb && (!thumb_safe_mask ||
+       count > RV32_ROM_CACHE_THUMB_BLOCK_LIMIT))
+     return false;
+-  unsigned mixed_count = 0;
+-  if (thumb)
+-  {
+-    if (!rv32_mixed_region_prepare(start, count, block_data,
++  /* Mixed-region records are only consumed by optional side entries.
++     If their metadata cannot be admitted, keep the ordinary entries. */
++  bool allow_side = thumb &&
++      rv32_rom_side_entry_count < RV32_ROM_SIDE_ENTRY_MAX;
++  if (allow_side)
++  {
++    unsigned mixed_count = 0;
++    allow_side = rv32_mixed_region_prepare(start, count, block_data,
+             side_prefix, side_remaining, side_prefix_cost,
+-            side_total_cost, rv32_thumb_mixed_pending, &mixed_count) ||
+-        !rv32_mixed_region_reserve(mixed_count) ||
+-        (mixed_count && rv32_mixed_region_count &&
++            side_total_cost, rv32_thumb_mixed_pending, &mixed_count) &&
++        rv32_mixed_region_reserve(mixed_count) &&
++        !(mixed_count && rv32_mixed_region_count &&
+          rv32_mixed_region_body(
+              &rv32_mixed_regions[rv32_mixed_region_count - 1]) >=
+-         rv32_mixed_region_body(&rv32_thumb_mixed_pending[0])))
+-      return false;
+-    if (mixed_count)
++         rv32_mixed_region_body(&rv32_thumb_mixed_pending[0]));
++    if (allow_side && mixed_count)
+     {
+       memcpy(rv32_mixed_regions + rv32_mixed_region_count,
+           rv32_thumb_mixed_pending,
+@@ -5525,7 +5528,7 @@
+       break;
+   }
+ #if RV32_ROM_SIDE_ENTRIES
+-  if (thumb && side_prefix && side_remaining)
++  if (allow_side && side_prefix && side_remaining)
+   {
+     for (s32 i = 1; i < count; i++)
+     {
