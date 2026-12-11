@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BLikachu Pocket · QEMU</title>
+<link rel="stylesheet" href="/vendor/xterm.css">
+<script src="/vendor/xterm.js"></script>
+<script src="/vendor/addon-fit.js"></script>
+<style>
+  :root {
+    --bg: #55565a;
+    --bg-2: #3a3b3f;
+    --panel: rgba(24, 25, 27, .55);
+    --line: rgba(255, 255, 255, .06);
+    --ink: #c9c6be;
+    --muted: #8a877f;
+    --log-bg: #1d1e20;
+    --log-ink: #d7d4cc;
+    --accent: #e8553f;
+    --on-bg: #f4f2ec;
+    --on-bg-muted: #dcd9d1;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg-2); }
+  html, body { margin: 0; }
+  body {
+    min-height: 100vh;
+    background: radial-gradient(ellipse at 30% 15%, #67686d 0%, var(--bg) 45%, var(--bg-2) 100%);
+    color: var(--ink);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif;
+  }
+  main {
+    display: grid;
+    grid-template-columns: minmax(340px, 560px) minmax(0, 1fr);
+    gap: 24px;
+    height: 100vh;
+    padding: 20px 24px;
+  }
+  .stage { display: flex; flex-direction: column; align-items: center; min-height: 0; position: relative; }
+  header { width: 100%; display: flex; align-items: baseline; justify-content: space-between; }
+  h1 { font-size: 15px; font-weight: 600; letter-spacing: .02em; margin: 0; }
+  .stage h1 { color: var(--on-bg); }
+  .state { font-size: 12px; color: var(--on-bg-muted); display: flex; align-items: center; gap: 6px; }
+  .state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #b5b1a8; }
+  .state.on::before { background: #7ec495; box-shadow: 0 0 6px #7ec495; }
+  .head-right { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 12px; }
+  .sound { font: inherit; font-size: 12px; color: var(--on-bg-muted); background: none;
+           border: 1px solid currentColor; border-radius: 10px; padding: 0 8px; cursor: pointer; }
+  .sound.on { color: var(--on-bg); }
+  a.sound { text-decoration: none; }
+  .hint { position: absolute; bottom: 0; left: 50%; transform: translateX(-50%); width: max-content; max-width: 92%;
+          font-size: 12px; color: var(--on-bg-muted); text-align: center; padding: 8px 12px; border-radius: 10px;
+          background: var(--panel); border: 1px solid var(--line); backdrop-filter: blur(4px); }
+  kbd { font: 11px ui-monospace, Menlo, monospace; border: 1px solid var(--line); border-bottom-width: 2px;
+        border-radius: 4px; padding: 0 4px; background: var(--panel); color: var(--ink); }
+
+  /* The device: the photo is 1254 x 1254, its screen window spans
+     x 424-918, y 284-679. The LCD sits inset in it, clear of the rounded
+     corners, on the window's black. */
+  #device { position: relative; width: 100%; max-height: calc(100vh - 150px); aspect-ratio: 1;
+            margin: 8px auto 0; flex: 0 1 auto; user-select: none; outline: none;
+            filter: drop-shadow(6px 10px 14px rgba(0, 0, 0, .35)); }
+  #device.off { filter: saturate(.5) brightness(.9); }
+  #window { position: absolute; left: 33.81%; top: 22.65%; width: 39.39%; height: 31.50%;
+            background: #000; border-radius: 6%; display: flex; align-items: center; justify-content: center; }
+  #screenCanvas { height: 100%; aspect-ratio: 240 / 216; image-rendering: pixelated; display: none; }
+  #screenUnavailable { font: 11px ui-monospace, Menlo, monospace; color: #e4e7e8; text-align: center;
+                       opacity: .7; }
+  #overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .key { position: absolute; transform: translate(-50%, -50%); border-radius: 50%; cursor: pointer; }
+  .key.down { background: rgba(255, 255, 255, .25); box-shadow: 0 0 0 2px rgba(255, 255, 255, .3); }
+  .key.pill { border-radius: 999px; }
+
+  .side { display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
+  .panel h2 { font-size: 11px; margin: 0 0 6px; color: var(--muted); font-weight: 600; text-transform: uppercase;
+              letter-spacing: .06em; }
+  .pins { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); align-items: center;
+          gap: 4px 14px; min-height: 26px; }
+  .pin { display: flex; align-items: center; gap: 6px; font-size: 12px; line-height: 1.25; }
+  .pin .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: #45464a; }
+  .pin .dot.lit { background: var(--accent); box-shadow: 0 0 5px var(--accent); }
+  .pin .name { color: var(--ink); }
+  .panels { display: flex; gap: 12px; }
+  .panels .panel { flex: 0 0 136px; }
+  .panels .panel.lines { flex: 1 1 0; min-width: 0; }
+  .panels .panel.power { flex: 0 0 auto; }
+  .power-row { display: flex; align-items: center; gap: 10px; min-height: 26px; font-size: 12px; }
+  .power-row input[type=number] { width: 64px; font: 12px ui-monospace, Menlo, monospace; color: var(--ink);
+                                   background: var(--log-bg); border: 1px solid var(--line); border-radius: 4px;
+                                   padding: 1px 4px; }
+  .power-row label { display: flex; align-items: center; gap: 6px; color: var(--ink); cursor: pointer; }
+  .hint #banner b { color: var(--on-bg); }
+  .row { display: flex; align-items: center; gap: 14px; min-height: 26px; }
+  .row .pos { font: 18px ui-monospace, Menlo, monospace; color: var(--ink); min-width: 40px; text-align: right; }
+  .row .lbl { color: var(--muted); font-size: 12px; white-space: nowrap; }
+
+  .logs { flex: 1; min-height: 200px; display: flex; flex-direction: column; background: var(--log-bg);
+          border-radius: 10px; overflow: hidden; }
+  .logs .bar { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #2e2f32;
+               color: #9a978f; font-size: 12px; }
+  .logs .bar b { color: var(--log-ink); font-weight: 600; }
+  .logs .bar .tip { margin-left: auto; }
+  #term { flex: 1; min-height: 0; }
+  #term .xterm { padding: 6px 4px 6px 10px; }
+
+  @media (max-width: 900px) {
+    main { display: flex; flex-direction: column; padding: 16px; height: auto; }
+    #device { max-height: 60vh; }
+    .logs { min-height: 240px; }
+    .panels { flex-wrap: wrap; }
+    .panels .panel { flex: 1 1 0; }
+    .panels .panel.lines { flex-basis: 100%; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <section class="stage">
+    <header>
+      <h1>BLikachu Pocket · QEMU</h1>
+      <span class="head-right">
+        <a class="sound" id="web" target="_blank" hidden
+           title="The device's own web server (ROM manager, firmware update), through Wi-Fi">device web</a>
+        <button class="sound" id="addRoms" type="button" hidden
+                title="Upload ROMs to the device through its web server; or drop files on the device">add ROMs</button>
+        <input id="romFiles" type="file" multiple hidden accept=".gb,.gbc,.nes,.sfc,.smc,.gba">
+        <button class="sound" id="reset" type="button"
+                title="Reset QEMU in software, not a physical button press">reset</button>
+        <button class="sound" id="sound" type="button"
+                title="Play the buzzer: the PCM the firmware drives through its duty cycle">sound off</button>
+        <span class="state" id="state">waiting for QEMU…</span>
+      </span>
+    </header>
+
+    <div id="device" tabindex="0" role="img" aria-label="BLikachu Pocket">
+      <div id="window">
+        <canvas id="screenCanvas" width="240" height="216"></canvas>
+        <div id="screenUnavailable">Guest has not initialized<br>the display (yet).</div>
+      </div>
+      <img id="overlay" src="/overlay.png" alt="">
+    </div>
+
+    <div class="hint">
+      <span id="help">Click the buttons, or <kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd> d-pad ·
+      <kbd>X</kbd> A · <kbd>Z</kbd> B · <kbd>Enter</kbd> START · <kbd>Shift</kbd> SELECT</span>
+      <span id="banner" hidden><b>Powered off</b><br>
+      <button class="sound" id="powerOn" type="button"
+              title="Start the device again on the same flash">power on</button></span>
+    </div>
+  </section>
+
+  <section class="side">
+    <div class="logs">
+      <div class="bar">
+        <b>UART0</b><span id="logState">connecting…</span>
+        <span class="tip">click to type</span>
+      </div>
+      <div id="term"></div>
+    </div>
+    <div class="panels">
+      <div class="panel">
+        <h2>Screen</h2>
+        <div class="row">
+          <span class="pos" id="fps">—</span>
+          <span class="lbl" title="Frames per second on the device's panel">fps</span>
+        </div>
+      </div>
+      <div class="panel power">
+        <h2>Power</h2>
+        <div class="power-row">
+          <label title="USB 5 V on the MCP73871: PG and STAT1 (charging) pull low">
+            <input type="checkbox" id="usbPower"> USB</label>
+          <input type="number" id="batteryMv" min="0" max="4500" step="50"
+                 title="Battery voltage (VBAT, measured on GPIO10 through /2)"><span class="lbl">mV</span>
+        </div>
+      </div>
+      <div class="panel lines">
+        <h2>Board lines</h2>
+        <div class="pins" id="pins"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const post = (path, body) =>
+    fetch(path, { method: "POST", body: body && JSON.stringify(body) }).catch(() => {});
+
+  $("reset").addEventListener("click", async () => {
+    $("reset").disabled = true;
+    try {
+      const r = await fetch("/qmp", { method: "POST", body: JSON.stringify({ execute: "system_reset" }) });
+      const result = await r.json();
+      if (result.error) throw new Error(result.error.desc);
+    } catch (error) {
+      alert(`Software reset failed: ${error.message}`);
+    } finally {
+      $("reset").disabled = false;
+    }
+  });
+
+  /* ---------- buttons: each drives its GPIO low while held ---------- */
+  // Hotspots in photo pixels: centre x, centre y, width, height.
+  const KEYS = {
+    up: [428, 846, 90, 90], down: [428, 990, 90, 90],
+    left: [352, 918, 90, 90], right: [505, 918, 90, 90],
+    a: [975, 852, 110, 110], b: [805, 925, 110, 110],
+    select: [577, 1086, 120, 58, "pill"], start: [781, 1086, 120, 58, "pill"],
+  };
+  // The small button by the speaker resets the chip.
+  {
+    const el = document.createElement("div");
+    el.className = "key";
+    el.title = "RESET";
+    Object.assign(el.style, { left: 950 / 12.54 + "%", top: 1025 / 12.54 + "%",
+                              width: 44 / 12.54 + "%", height: 44 / 12.54 + "%" });
+    el.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      el.classList.add("down");
+      fetch("/qmp", { method: "POST", body: JSON.stringify({ execute: "system_reset" }) });
+    });
+    el.addEventListener("pointerup", () => el.classList.remove("down"));
+    el.addEventListener("pointerleave", () => el.classList.remove("down"));
+    $("device").append(el);
+  }
+  const KEYMAP = { ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
+                   x: "a", X: "a", z: "b", Z: "b", Enter: "start", Shift: "select" };
+  const held = {};
+  function press(name, pressed) {
+    if (!!held[name] === pressed) return;
+    held[name] = pressed;
+    KEYS[name].el.classList.toggle("down", pressed);
+    post("/button", { name, pressed });
+  }
+  for (const [name, [x, y, w, h, cls]] of Object.entries(KEYS)) {
+    const el = document.createElement("div");
+    el.className = "key" + (cls ? " " + cls : "");
+    el.title = name.toUpperCase();
+    Object.assign(el.style, { left: x / 12.54 + "%", top: y / 12.54 + "%",
+                              width: w / 12.54 + "%", height: h / 12.54 + "%" });
+    el.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      $("device").focus({ preventScroll: true });
+      el.setPointerCapture(e.pointerId);
+      press(name, true);
+    });
+    el.addEventListener("pointerup", () => press(name, false));
+    el.addEventListener("pointercancel", () => press(name, false));
+    KEYS[name].el = el;
+    $("device").append(el);
+  }
+  // Keys drive the buttons unless the console has focus.
+  const forTerm = (e) => e.target.closest && e.target.closest("#term");
+  addEventListener("keydown", (e) => {
+    const name = KEYMAP[e.key];
+    if (name && !forTerm(e)) { e.preventDefault(); if (!e.repeat) press(name, true); }
+  });
+  addEventListener("keyup", (e) => {
+    const name = KEYMAP[e.key];
+    if (name && !forTerm(e)) { e.preventDefault(); press(name, false); }
+  });
+  addEventListener("blur", () => Object.keys(held).forEach((n) => press(n, false)));
+
+  /* ---------- screen ---------- */
+  // The panel is 240 x 240; the case shows rows 24-239. QEMU's own
+  // placeholder console (any other size) is not the device's display.
+  const VIEW_Y = 24;
+  let frameNo = 0, drawn = 0, gotFrame = false;
+  function openScreen(es) {
+    es.addEventListener("frame", async (e) => {
+      const n = ++frameNo;
+      const png = Uint8Array.from(atob(e.data), (c) => c.charCodeAt(0));
+      const bitmap = await createImageBitmap(new Blob([png], { type: "image/png" }));
+      if (n < drawn) { bitmap.close(); return; }
+      drawn = n;
+      const panel = bitmap.width === 240 && bitmap.height === 240;
+      if (panel !== gotFrame) {
+        gotFrame = panel;
+        $("screenCanvas").style.display = panel ? "block" : "none";
+        $("screenUnavailable").style.display = panel ? "none" : "";
+      }
+      if (panel) $("screenCanvas").getContext("2d").drawImage(bitmap, 0, VIEW_Y, 240, 216, 0, 0, 240, 216);
+      bitmap.close();
+    });
+    es.addEventListener("fps", (e) => { $("fps").textContent = gotFrame ? e.data : "—"; });
+  }
+
+  /* ---------- UART0 ---------- */
+  const term = new Terminal({
+    fontSize: 12, fontFamily: "ui-monospace, Menlo, monospace", scrollback: 5000, convertEol: true,
+    cursorBlink: true, theme: { background: "#1d1e20", foreground: "#d7d4cc" },
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open($("term"));
+  fit.fit();
+  new ResizeObserver(() => fit.fit()).observe($("term"));
+  let keys = "", sending = false;
+  async function flushKeys() {
+    if (sending || !keys) return;
+    sending = true;
+    const out = keys; keys = "";
+    await fetch("/console/input", { method: "POST", body: out }).catch(() => {});
+    sending = false;
+    flushKeys();
+  }
+  term.onData((d) => { keys += d; flushKeys(); });
+  function openLogs(es) {
+    es.addEventListener("open", () => { $("logState").textContent = "live"; });
+    es.addEventListener("console-backlog", (e) => { term.reset(); term.write(JSON.parse(e.data)); });
+    es.addEventListener("console", (e) => term.write(JSON.parse(e.data)));
+    es.addEventListener("error", () => { $("logState").textContent = "waiting for the device…"; });
+  }
+
+  /* ---------- board lines ---------- */
+  // GPIO: name, pin, active level.
+  const LINES = [
+    ["Power latch", 19, 1], ["LED0", 34, 0],
+    ["Charger PG", 13, 0], ["Charging", 11, 0], ["Charge done", 12, 0],
+  ];
+  const dots = LINES.map(([name, pin]) => {
+    const el = document.createElement("div");
+    el.className = "pin";
+    el.innerHTML = `<span class="dot"></span><span class="name"></span>`;
+    el.querySelector(".name").textContent = name;
+    el.title = `GPIO${pin}`;
+    $("pins").append(el);
+    return el.querySelector(".dot");
+  });
+  let wasLinked = false;
+  $("powerOn").addEventListener("click", () => {
+    $("powerOn").disabled = true;
+    post("/power-on");
+  });
+  $("usbPower").addEventListener("change", (e) => post("/power", { usb_power: e.target.checked }));
+  $("batteryMv").addEventListener("change", (e) => post("/power", { battery_mv: Number(e.target.value) }));
+  function render(state) {
+    const on = state.linked;
+    wasLinked = wasLinked || on;
+    $("banner").hidden = on || !wasLinked;
+    $("help").hidden = !on && wasLinked;
+    if (on) $("powerOn").disabled = false;
+    if (!on && gotFrame) {
+      gotFrame = false;
+      $("screenCanvas").style.display = "none";
+      $("screenUnavailable").style.display = "";
+    }
+    if (on && document.activeElement !== $("batteryMv")) $("batteryMv").value = state.battery_mv;
+    if (on) $("usbPower").checked = state.usb_power;
+    $("state").textContent = on ? "running" : (wasLinked ? "powered off" : "QEMU not running");
+    $("state").classList.toggle("on", on);
+    $("device").classList.toggle("off", !on);
+    const level = (pin) => Number((BigInt(state.pins) >> BigInt(pin)) & 1n);
+    LINES.forEach(([, pin, active], i) => {
+      const lit = level(pin) === active;
+      dots[i].classList.toggle("lit", lit);
+      dots[i].title = level(pin) ? "high" : "low";
+    });
+    // The backlight follows PWM0 channel 0; perceived brightness is
+    // roughly the square root of the LED's duty cycle.
+    const duty = (state.backlight || 0) / 1000;
+    $("screenCanvas").style.filter = `brightness(${duty ? Math.sqrt(duty).toFixed(3) : 0})`;
+  }
+
+  /* ---------- the buzzer ---------- */
+  // Samples are the buzzer's duty cycle at 20 kHz; only its changes are
+  // heard, so a slow running mean removes the DC part.
+  const RATE = 20000;
+  let audio = null, soundOn = false, playAt = 0, mean = 128;
+  try { soundOn = localStorage.getItem("sound") === "1"; } catch (e) {}
+  function soundShow() {
+    $("sound").textContent = soundOn ? "sound on" : "sound off";
+    $("sound").classList.toggle("on", soundOn);
+  }
+  function soundUnlock() {
+    if (!soundOn) return;
+    audio = audio || new AudioContext();
+    audio.resume();
+  }
+  $("sound").addEventListener("click", () => {
+    soundOn = !soundOn;
+    try { localStorage.setItem("sound", soundOn ? "1" : "0"); } catch (e) {}
+    soundUnlock();
+    soundShow();
+  });
+  document.addEventListener("pointerdown", soundUnlock);
+  document.addEventListener("keydown", soundUnlock);
+  soundShow();
+  function onAudio(b64) {
+    if (!soundOn || !audio || audio.state !== "running") return;
+    const raw = atob(b64);
+    const buf = audio.createBuffer(1, raw.length, RATE), d = buf.getChannelData(0);
+    for (let i = 0; i < raw.length; i++) {
+      const v = raw.charCodeAt(i);
+      mean += (v - mean) / 2048;
+      d[i] = (v - mean) / 128 * 0.6;
+    }
+    const src = audio.createBufferSource();
+    src.buffer = buf;
+    src.connect(audio.destination);
+    const now = audio.currentTime;
+    if (playAt < now || playAt > now + 0.5) playAt = now + 0.08;
+    src.start(playAt);
+    playAt += buf.duration;
+  }
+
+  fetch("/config").then((r) => r.json()).then((cfg) => {
+    if (cfg.web) {
+      $("web").href = cfg.web;
+      $("web").hidden = false;
+      $("addRoms").hidden = false;
+    }
+  });
+
+  /* ---------- ROM upload: one file at a time, through the device's web server ---------- */
+  let uploading = false;
+  async function uploadRoms(files) {
+    if (uploading || !files.length || $("addRoms").hidden) return;
+    uploading = true;
+    $("addRoms").disabled = true;
+    const failed = [];
+    for (const [i, f] of [...files].entries()) {
+      $("addRoms").textContent = `uploading ${i + 1}/${files.length}…`;
+      try {
+        const r = await fetch("/rom?name=" + encodeURIComponent(f.name), { method: "POST", body: f });
+        const text = await r.text();
+        if (!r.ok || text.trim() !== "ok") failed.push(`${f.name}: ${text.trim() || r.status}`);
+      } catch (e) {
+        failed.push(`${f.name}: ${e.message}`);
+      }
+    }
+    $("addRoms").textContent = "add ROMs";
+    $("addRoms").disabled = false;
+    $("romFiles").value = "";
+    uploading = false;
+    if (failed.length) alert("Not uploaded:\n" + failed.join("\n"));
+  }
+  $("addRoms").addEventListener("click", () => $("romFiles").click());
+  $("romFiles").addEventListener("change", (e) => uploadRoms(e.target.files));
+  $("device").addEventListener("dragover", (e) => e.preventDefault());
+  $("device").addEventListener("drop", (e) => {
+    e.preventDefault();
+    uploadRoms(e.dataTransfer.files);
+  });
+
+  const es = new EventSource("/stream");
+  es.onmessage = (e) => render(JSON.parse(e.data));
+  es.onerror = () => render({ linked: false, pins: 0 });
+  es.addEventListener("audio", (e) => onAudio(e.data));
+  openLogs(es);
+  openScreen(es);
+})();
+</script>
+</body>
+</html>

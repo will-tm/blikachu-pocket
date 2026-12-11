@@ -1,0 +1,98 @@
+--- a/source/cpufetch.h
++++ b/source/cpufetch.h
+@@ -40,16 +40,39 @@
+    return low | ((uint32_t)S9xPCRead(2) << 16);
+ }
+ 
+-static INLINE void S9xPCPrepare(void)
++#ifndef SA1_OPCODES
++/* Resolve the opcode's mapping once, before charging its memory cycles.
++ * Operand reads still resolve their own block and handle bank wrapping. */
++static INLINE uint8_t S9xPCFetchOpcode(void)
+ {
+ #if defined(SNES_READONLY_ROM) && !defined(SA1_OPCODES)
+    uintptr_t pc = (uintptr_t)CPU.PC - (uintptr_t)CPU.PCBase;
+    uint32_t address = ICPU.ShiftedPB | (uint16_t)pc;
+-   if (pc > 0xffff || CPU.PCBase != Memory.Map[address >> MEMMAP_SHIFT])
++   uint8_t *map = Memory.Map[address >> MEMMAP_SHIFT];
++   if (pc > 0xffff || CPU.PCBase != map)
+       S9xSetPCBase(address);
++   CPU.PCAtOpcodeStart = CPU.PC;
++   CPU.Cycles += CPU.MemSpeed;
++   uint8_t opcode;
++   if ((uintptr_t)map >= MAP_LAST)
++      opcode = map[(uint16_t)pc];
++   else
++   {
++      int32_t cycles = CPU.Cycles;
++      opcode = S9xGetByte(address);
++      CPU.Cycles = cycles;
++   }
++   CPU.PC++;
++   return opcode;
++#else
++   CPU.PCAtOpcodeStart = CPU.PC;
++   CPU.Cycles += CPU.MemSpeed;
++   return S9xPCReadNext();
+ #endif
+ }
+ 
++#endif
++
+ static INLINE uint16_t S9xPCImmediateWord(uint32_t address)
+ {
+ #if defined(SNES_READONLY_ROM) && !defined(SA1_OPCODES)
+--- a/source/cpuexec.c
++++ b/source/cpuexec.c
+@@ -99,10 +99,8 @@
+                break;
+          }
+ 
+-         S9xPCPrepare();
+-         CPU.PCAtOpcodeStart = CPU.PC;
+-         CPU.Cycles += CPU.MemSpeed;
+-         (*ICPU.S9xOpcodes [S9xPCReadNext()].S9xOpcode)();
++         uint8_t opcode = S9xPCFetchOpcode();
++         (*ICPU.S9xOpcodes [opcode].S9xOpcode)();
+ 
+          if (SA1.Executing)
+             S9xSA1MainLoop();
+@@ -188,10 +186,8 @@
+                break;
+          }
+ 
+-         S9xPCPrepare();
+-         CPU.PCAtOpcodeStart = CPU.PC;
+-         CPU.Cycles += CPU.MemSpeed;
+-         (*ICPU.S9xOpcodes [S9xPCReadNext()].S9xOpcode)();
++         uint8_t opcode = S9xPCFetchOpcode();
++         (*ICPU.S9xOpcodes [opcode].S9xOpcode)();
+ 
+          if (SA1.Executing)
+             S9xSA1MainLoop();
+@@ -277,10 +273,8 @@
+                break;
+          }
+ 
+-         S9xPCPrepare();
+-         CPU.PCAtOpcodeStart = CPU.PC;
+-         CPU.Cycles += CPU.MemSpeed;
+-         (*ICPU.S9xOpcodes [S9xPCReadNext()].S9xOpcode)();
++         uint8_t opcode = S9xPCFetchOpcode();
++         (*ICPU.S9xOpcodes [opcode].S9xOpcode)();
+          DO_HBLANK_CHECK_SFX();
+ 
+ #ifdef LAGFIX
+@@ -363,10 +357,8 @@
+                break;
+          }
+ 
+-         S9xPCPrepare();
+-         CPU.PCAtOpcodeStart = CPU.PC;
+-         CPU.Cycles += CPU.MemSpeed;
+-         (*ICPU.S9xOpcodes [S9xPCReadNext()].S9xOpcode)();
++         uint8_t opcode = S9xPCFetchOpcode();
++         (*ICPU.S9xOpcodes [opcode].S9xOpcode)();
+          DO_HBLANK_CHECK_NoSFX();
+ 
+ #ifdef LAGFIX

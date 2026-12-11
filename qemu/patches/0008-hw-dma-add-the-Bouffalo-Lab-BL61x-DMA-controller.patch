@@ -1,0 +1,470 @@
+From 3e9a26777add0c0c52a509de918d0591d697bef0 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:37:47 -0500
+Subject: [PATCH 08/11] hw/dma: add the Bouffalo Lab BL61x DMA controller
+
+A PL080 derivative: per-channel source, destination, linked list,
+control and config. A channel runs its whole transfer, following its
+linked-list items, when enabled; terminal count is reported for items
+with Control.I, and CxConfig's ITC/IE mask the interrupts. Peripheral to
+memory transfers stay pending.
+---
+ hw/dma/Kconfig     |   3 +
+ hw/dma/bflb_dma.c  | 427 +++++++++++++++++++++++++++++++++++++++++++++
+ hw/dma/meson.build |   1 +
+ 3 files changed, 431 insertions(+)
+ create mode 100644 hw/dma/bflb_dma.c
+
+diff --git a/hw/dma/Kconfig b/hw/dma/Kconfig
+index 98fbb1b..9e40124 100644
+--- a/hw/dma/Kconfig
++++ b/hw/dma/Kconfig
+@@ -30,3 +30,6 @@ config SIFIVE_PDMA
+ config XLNX_CSU_DMA
+     bool
+     select REGISTER
++
++config BFLB_DMA
++    bool
+diff --git a/hw/dma/bflb_dma.c b/hw/dma/bflb_dma.c
+new file mode 100644
+index 0000000..6d61da0
+--- /dev/null
++++ b/hw/dma/bflb_dma.c
+@@ -0,0 +1,427 @@
++/*
++ * Bouffalo Lab BL61x DMA controller (PL080 derivative).
++ *
++ * A channel runs its whole transfer, following its linked-list items, as
++ * soon as it is enabled; memory and peripheral FIFOs are accessed through
++ * the system address space. A terminal count is reported when the
++ * finishing item has its interrupt bit (Control.I) set. In CxConfig the
++ * ITC and IE bits mask the terminal-count and error interrupts.
++ *
++ * Peripheral-to-memory transfers wait for data: they are left enabled and
++ * finish only when stopped.
++ *
++ * Writes to the "paced-addr" FIFO (the GPIO FIFO, which shifts out one
++ * element every "paced-ns") are done at once, but the channel stays
++ * enabled until its last element would have entered the FIFO: the FIFO
++ * keeps draining a running schedule, and while "paced-fifo" elements are
++ * still queued a new transfer continues it without a gap, as the hardware
++ * hides the restart. The board sets "paced-ns" (any time) to the FIFO's
++ * slot length.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "migration/vmstate.h"
++#include "system/address-spaces.h"
++#include "system/dma.h"
++#include "qemu/timer.h"
++#include "hw/core/qdev-properties.h"
++
++#define TYPE_BFLB_DMA "bflb.dma"
++OBJECT_DECLARE_SIMPLE_TYPE(BflbDmaState, BFLB_DMA)
++
++#define DMA_CHANNELS 8
++
++#define R_INTSTATUS       0x00
++#define R_INTTCSTATUS     0x04
++#define R_INTTCCLEAR      0x08
++#define R_INTERRSTATUS    0x0c
++#define R_INTERRCLR       0x10
++#define R_RAWINTTCSTATUS  0x14
++#define R_RAWINTERRSTATUS 0x18
++#define R_ENBLDCHNS       0x1c
++#define R_TOP_CONFIG      0x30
++
++#define CH_SRC     0x00
++#define CH_DST     0x04
++#define CH_LLI     0x08
++#define CH_CONTROL 0x0c
++#define CH_CONFIG  0x10
++
++#define CTRL_SIZE_MASK  0xfff
++#define CTRL_SWIDTH(c)  (((c) >> 18) & 7)
++#define CTRL_DWIDTH(c)  (((c) >> 21) & 7)
++#define CTRL_SI         BIT(26)
++#define CTRL_DI         BIT(27)
++#define CTRL_I          BIT(31)
++
++#define CFG_E           BIT(0)
++#define CFG_FLOW(c)     (((c) >> 11) & 7)
++#define CFG_IE          BIT(14)
++#define CFG_ITC         BIT(15)
++
++#define FLOW_P_M        2
++
++typedef struct {
++    uint32_t src, dst, lli, control, config;
++    uint32_t paced;      /* elements written to the paced FIFO */
++    bool paced_tc;       /* terminal count to report when they drain */
++    QEMUTimer *drain;
++    struct BflbDmaState *dma;
++    int index;
++} BflbDmaChannel;
++
++struct BflbDmaState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mmio;
++    qemu_irq irq;
++    uint32_t raw_tc;
++    uint32_t raw_err;
++    uint32_t top_config;
++    uint32_t paced_addr;
++    uint32_t paced_ns;
++    uint32_t paced_fifo;     /* FIFO depth, elements */
++    int64_t paced_end;       /* when the FIFO runs empty */
++    BflbDmaChannel ch[DMA_CHANNELS];
++};
++
++static uint32_t dma_tc_status(BflbDmaState *s)
++{
++    uint32_t st = 0;
++
++    for (int i = 0; i < DMA_CHANNELS; i++) {
++        if ((s->raw_tc & BIT(i)) && !(s->ch[i].config & CFG_ITC)) {
++            st |= BIT(i);
++        }
++    }
++    return st;
++}
++
++static uint32_t dma_err_status(BflbDmaState *s)
++{
++    uint32_t st = 0;
++
++    for (int i = 0; i < DMA_CHANNELS; i++) {
++        if ((s->raw_err & BIT(i)) && !(s->ch[i].config & CFG_IE)) {
++            st |= BIT(i);
++        }
++    }
++    return st;
++}
++
++static void dma_update(BflbDmaState *s)
++{
++    qemu_set_irq(s->irq, (dma_tc_status(s) | dma_err_status(s)) != 0);
++}
++
++static bool dma_copy(BflbDmaState *s, BflbDmaChannel *c)
++{
++    unsigned sw = 1 << MIN(CTRL_SWIDTH(c->control), 3);
++    unsigned dw = 1 << MIN(CTRL_DWIDTH(c->control), 3);
++    uint32_t count = c->control & CTRL_SIZE_MASK;
++    uint8_t buf[8];
++
++    for (uint32_t i = 0; i < count; i++) {
++        /* Each source element is written as destination-width pieces. */
++        if (dma_memory_read(&address_space_memory, c->src, buf, sw,
++                            MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++            return false;
++        }
++        for (unsigned off = 0; off < sw; off += dw) {
++            if (dma_memory_write(&address_space_memory, c->dst, buf + off,
++                                 MIN(dw, sw), MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++                return false;
++            }
++            if (s->paced_ns && c->dst == s->paced_addr) {
++                c->paced++;
++            }
++            if (c->control & CTRL_DI) {
++                c->dst += MIN(dw, sw);
++            }
++        }
++        if (c->control & CTRL_SI) {
++            c->src += sw;
++        }
++    }
++    c->control &= ~CTRL_SIZE_MASK;
++    return true;
++}
++
++static void dma_run(BflbDmaState *s, int n)
++{
++    BflbDmaChannel *c = &s->ch[n];
++
++    if (CFG_FLOW(c->config) == FLOW_P_M) {
++        return;
++    }
++    c->paced = 0;
++    c->paced_tc = false;
++    for (;;) {
++        bool tc = c->control & CTRL_I;
++
++        if (!dma_copy(s, c)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "bflb.dma: channel %d bus error\n", n);
++            s->raw_err |= BIT(n);
++            break;
++        }
++        if (tc && c->paced) {
++            c->paced_tc = true;
++        } else if (tc) {
++            s->raw_tc |= BIT(n);
++        }
++        if (!c->lli) {
++            break;
++        }
++        uint32_t item[4];
++
++        if (dma_memory_read(&address_space_memory, c->lli, item, sizeof(item),
++                            MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++            s->raw_err |= BIT(n);
++            break;
++        }
++        c->src = le32_to_cpu(item[0]);
++        c->dst = le32_to_cpu(item[1]);
++        c->lli = le32_to_cpu(item[2]);
++        c->control = le32_to_cpu(item[3]);
++    }
++    if (c->paced && !(s->raw_err & BIT(n))) {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++        s->paced_end = MAX(now, s->paced_end) + (int64_t)c->paced * s->paced_ns;
++        timer_mod(c->drain, MAX(now, s->paced_end -
++                                (int64_t)s->paced_fifo * s->paced_ns));
++        return;
++    }
++    c->config &= ~CFG_E;
++}
++
++static void dma_drained(void *opaque)
++{
++    BflbDmaChannel *c = opaque;
++    BflbDmaState *s = c->dma;
++
++    if (c->paced_tc) {
++        s->raw_tc |= BIT(c->index);
++    }
++    c->paced = 0;
++    c->paced_tc = false;
++    c->config &= ~CFG_E;
++    dma_update(s);
++}
++
++static uint64_t dma_read(void *opaque, hwaddr addr, unsigned size)
++{
++    BflbDmaState *s = opaque;
++    uint32_t en = 0;
++
++    if (addr >= 0x100) {
++        int n = addr / 0x100 - 1;
++        BflbDmaChannel *c = &s->ch[n];
++
++        switch (addr & 0xff) {
++        case CH_SRC:
++            return c->src;
++        case CH_DST:
++            return c->dst;
++        case CH_LLI:
++            return c->lli;
++        case CH_CONTROL:
++            return c->control;
++        case CH_CONFIG:
++            return c->config;
++        default:
++            return 0;
++        }
++    }
++    switch (addr) {
++    case R_INTSTATUS:
++        return dma_tc_status(s) | dma_err_status(s);
++    case R_INTTCSTATUS:
++        return dma_tc_status(s);
++    case R_INTERRSTATUS:
++        return dma_err_status(s);
++    case R_RAWINTTCSTATUS:
++        return s->raw_tc;
++    case R_RAWINTERRSTATUS:
++        return s->raw_err;
++    case R_ENBLDCHNS:
++        for (int i = 0; i < DMA_CHANNELS; i++) {
++            en |= (s->ch[i].config & CFG_E) ? BIT(i) : 0;
++        }
++        return en;
++    case R_TOP_CONFIG:
++        return s->top_config;
++    default:
++        return 0;
++    }
++}
++
++static void dma_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    BflbDmaState *s = opaque;
++
++    if (addr >= 0x100) {
++        int n = addr / 0x100 - 1;
++        BflbDmaChannel *c = &s->ch[n];
++        bool start;
++
++        switch (addr & 0xff) {
++        case CH_SRC:
++            c->src = val;
++            break;
++        case CH_DST:
++            c->dst = val;
++            break;
++        case CH_LLI:
++            c->lli = val;
++            break;
++        case CH_CONTROL:
++            c->control = val;
++            break;
++        case CH_CONFIG:
++            start = (val & CFG_E) && !(c->config & CFG_E);
++            if (!(val & CFG_E) && c->paced) {
++                /* Stopped while draining: drop the rest. */
++                timer_del(c->drain);
++                c->paced = 0;
++                c->paced_tc = false;
++            }
++            c->config = val;
++            if (start) {
++                dma_run(s, n);
++            }
++            break;
++        default:
++            break;
++        }
++        dma_update(s);
++        return;
++    }
++    switch (addr) {
++    case R_INTTCCLEAR:
++        s->raw_tc &= ~val;
++        break;
++    case R_INTERRCLR:
++        s->raw_err &= ~val;
++        break;
++    case R_TOP_CONFIG:
++        s->top_config = val;
++        break;
++    default:
++        break;
++    }
++    dma_update(s);
++}
++
++static const MemoryRegionOps dma_ops = {
++    .read = dma_read,
++    .write = dma_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void bflb_dma_realize(DeviceState *dev, Error **errp)
++{
++    BflbDmaState *s = BFLB_DMA(dev);
++
++    memory_region_init_io(&s->mmio, OBJECT(dev), &dma_ops, s, TYPE_BFLB_DMA,
++                          0x100 * (DMA_CHANNELS + 1));
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mmio);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    for (int i = 0; i < DMA_CHANNELS; i++) {
++        s->ch[i].dma = s;
++        s->ch[i].index = i;
++        s->ch[i].drain = timer_new_ns(QEMU_CLOCK_VIRTUAL, dma_drained, &s->ch[i]);
++    }
++}
++
++static void bflb_dma_reset(DeviceState *dev)
++{
++    BflbDmaState *s = BFLB_DMA(dev);
++
++    s->raw_tc = s->raw_err = s->top_config = 0;
++    s->paced_end = 0;
++    for (int i = 0; i < DMA_CHANNELS; i++) {
++        BflbDmaChannel *c = &s->ch[i];
++
++        timer_del(c->drain);
++        c->src = c->dst = c->lli = c->control = c->config = 0;
++        c->paced = 0;
++        c->paced_tc = false;
++    }
++}
++
++static const Property bflb_dma_properties[] = {
++    DEFINE_PROP_UINT32("paced-addr", BflbDmaState, paced_addr, 0),
++    DEFINE_PROP_UINT32("paced-fifo", BflbDmaState, paced_fifo, 0),
++};
++
++static const VMStateDescription vmstate_dma_channel = {
++    .name = "bflb.dma/channel",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(src, BflbDmaChannel),
++        VMSTATE_UINT32(dst, BflbDmaChannel),
++        VMSTATE_UINT32(lli, BflbDmaChannel),
++        VMSTATE_UINT32(control, BflbDmaChannel),
++        VMSTATE_UINT32(config, BflbDmaChannel),
++        VMSTATE_UINT32(paced, BflbDmaChannel),
++        VMSTATE_BOOL(paced_tc, BflbDmaChannel),
++        VMSTATE_TIMER_PTR(drain, BflbDmaChannel),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_dma = {
++    .name = TYPE_BFLB_DMA,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(raw_tc, BflbDmaState),
++        VMSTATE_UINT32(raw_err, BflbDmaState),
++        VMSTATE_UINT32(top_config, BflbDmaState),
++        VMSTATE_INT64(paced_end, BflbDmaState),
++        VMSTATE_STRUCT_ARRAY(ch, BflbDmaState, DMA_CHANNELS, 1,
++                             vmstate_dma_channel, BflbDmaChannel),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void bflb_dma_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = bflb_dma_realize;
++    device_class_set_legacy_reset(dc, bflb_dma_reset);
++    dc->vmsd = &vmstate_dma;
++    device_class_set_props(dc, bflb_dma_properties);
++}
++
++static void bflb_dma_instance_init(Object *obj)
++{
++    object_property_add_uint32_ptr(obj, "paced-ns", &BFLB_DMA(obj)->paced_ns,
++                                   OBJ_PROP_FLAG_READWRITE);
++}
++
++static const TypeInfo bflb_dma_info = {
++    .name = TYPE_BFLB_DMA,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(BflbDmaState),
++    .instance_init = bflb_dma_instance_init,
++    .class_init = bflb_dma_class_init,
++};
++
++static void bflb_dma_register_types(void)
++{
++    type_register_static(&bflb_dma_info);
++}
++
++type_init(bflb_dma_register_types)
+diff --git a/hw/dma/meson.build b/hw/dma/meson.build
+index cc7810b..694f40c 100644
+--- a/hw/dma/meson.build
++++ b/hw/dma/meson.build
+@@ -12,3 +12,4 @@ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_dma.c', 'soc_dma.c'))
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_dma.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_PDMA', if_true: files('sifive_pdma.c'))
+ system_ss.add(when: 'CONFIG_XLNX_CSU_DMA', if_true: files('xlnx_csu_dma.c'))
++system_ss.add(when: 'CONFIG_BFLB_DMA', if_true: files('bflb_dma.c'))

@@ -1,0 +1,1352 @@
+From 023031813d05582ec7be4ab2b4c02a11cfd738cd Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 12:34:02 -0500
+Subject: [PATCH 10/11] hw/net: add the Bouffalo Lab BL61x Wi-Fi MAC and an
+ emulated access point
+
+The BL61x Wi-Fi MAC (RivieraWaves NX MAC) as its software uses it:
+state control with the idle interrupt, the microsecond counter and
+absolute timers, TSF, general and TX/RX interrupts through the
+RivieraWaves interrupt controller, key storage (read, write, address
+search), TX descriptor chains per access category and RX buffer 1 with
+its wrap phase. A transmitter address found in key storage is reported
+in the RX status with its entry.
+
+The emulated access point ("QEMU", WPA2-PSK, CCMP) beacons, answers
+probes, authentication and association, runs the 4-way handshake as
+authenticator and bridges data frames to a QEMU network backend. The
+virtual radio link carries protected frames in plaintext with their
+CCMP header and MIC field.
+---
+ hw/net/Kconfig           |   3 +
+ hw/net/bflb_wifi.c       | 688 +++++++++++++++++++++++++++++++++++++++
+ hw/net/meson.build       |   1 +
+ hw/net/wifi_ap.c         | 559 +++++++++++++++++++++++++++++++
+ include/hw/net/wifi_ap.h |  37 +++
+ 5 files changed, 1288 insertions(+)
+ create mode 100644 hw/net/bflb_wifi.c
+ create mode 100644 hw/net/wifi_ap.c
+ create mode 100644 include/hw/net/wifi_ap.h
+
+diff --git a/hw/net/Kconfig b/hw/net/Kconfig
+index f9a1dfb..6dd1042 100644
+--- a/hw/net/Kconfig
++++ b/hw/net/Kconfig
+@@ -157,3 +157,6 @@ config CAN_CTUCANFD_PCI
+     default y if PCI_DEVICES
+     depends on PCI && CAN_CTUCANFD
+     select CAN_BUS
++
++config BFLB_WIFI
++    bool
+diff --git a/hw/net/bflb_wifi.c b/hw/net/bflb_wifi.c
+new file mode 100644
+index 0000000..98cae0a
+--- /dev/null
++++ b/hw/net/bflb_wifi.c
+@@ -0,0 +1,688 @@
++/*
++ * Bouffalo Lab BL61x Wi-Fi MAC (RivieraWaves NX MAC), MAC core and MAC PL
++ * blocks at 0x24b00000, attached to an emulated access point.
++ *
++ * MAC core:
++ *   0x038  state control: next state in bits 7:4, current in 3:0; every
++ *          IDLE request raises the idle interrupt
++ *   0x0ac-0x0d4  key and address registers, 0x0c4 key storage access
++ *          (bit 31 reads, bit 30 writes the entry in bits 25:16; bit 29
++ *          searches for the address in 0x0bc/0x0c0 and returns its entry
++ *          in bits 23:16, or bit 28 when there is none)
++ *   0x120  free-running microsecond counter
++ *   0x128 + 4n  absolute timer n (0..9), compared with the counter
++ * MAC PL:
++ *   0x050  soft reset (bit 0, clears when done)
++ *   0x06c/0x070/0x074  general interrupt status/ack/enable; bit 3 is the
++ *          timer summary, bit 2 the idle interrupt
++ *   0x078/0x07c/0x080  TX/RX interrupt status/ack/enable; bit 6 + AC
++ *          transmit done, bit 16 frame received
++ *   0x084/0x088/0x08c  timer events/clear/unmask
++ *   0x0a4/0x0a8  TSF low/high (microseconds)
++ *   0x180/0x184  DMA control set/clear: bits 9..12 a new head for AC0..3
++ *          (head pointers at 0x19c + 4 * AC), bits 4..7 a new tail
++ *   0x1c8-0x1e4  RX buffers 1 and 2: start, end (last word), read, write;
++ *          read and write carry a wrap phase in bit 31
++ *
++ * Transmit walks the TX header descriptors (pattern 0xcafebabe) of an AC:
++ * the frame is the header descriptor's data then its payload buffer
++ * descriptors (0xcafefade); each descriptor gets "done, successful" in
++ * its status word. Protected frames get the 8-byte MIC field the hardware
++ * would append.
++ *
++ * The MAC's interrupts reach the CPU through the RivieraWaves interrupt
++ * controller at 0x24910000 (second region): status 0x00/0x04, raw
++ * 0x08/0x0c, unmask set 0x10/0x14, unmask clear 0x18/0x1c, index of the
++ * lowest pending source 0x40. Sources: 50 receive, 53 transmit done,
++ * 54 general, 55 protection trigger.
++ *
++ * Receive writes entries into RX buffer 1: a 156-byte descriptor whose
++ * header descriptor (pattern 0xbaadf00d) starts at +0x14, then one payload
++ * buffer descriptor and the frame with a 4-byte FCS field. A transmitter
++ * address found in the key storage is reported with its entry index.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/bswap.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "net/net.h"
++#include "system/address-spaces.h"
++#include "system/dma.h"
++#include "hw/net/wifi_ap.h"
++
++#define TYPE_BFLB_WIFI "bflb.wifi"
++OBJECT_DECLARE_SIMPLE_TYPE(BflbWifiState, BFLB_WIFI)
++
++#define WIFI_REGS        0x10000
++#define R(off)           ((off) / 4)
++
++/* MAC core */
++#define CORE_STATE       0x0038
++#define CORE_KEY0        0x00ac
++#define CORE_ENCR_CNTRL  0x00c4
++#define CORE_MONOTONIC   0x0120
++#define CORE_ABS_TIMER0  0x0128
++#define ABS_TIMERS       10
++
++/* MAC PL */
++#define PL_SOFT_RESET    0x8050
++#define PL_GEN_STATUS    0x806c
++#define PL_GEN_ACK       0x8070
++#define PL_GEN_ENABLE    0x8074
++#define PL_TXRX_STATUS   0x8078
++#define PL_TXRX_ACK      0x807c
++#define PL_TXRX_ENABLE   0x8080
++#define PL_TIMER_EVENTS  0x8084
++#define PL_TIMER_CLEAR   0x8088
++#define PL_TIMER_UNMASK  0x808c
++#define PL_TSF_LO        0x80a4
++#define PL_TSF_HI        0x80a8
++#define PL_DMA_SET       0x8180
++#define PL_DMA_CLEAR     0x8184
++#define PL_DMA_STATUS1   0x8188
++#define PL_TX_HEAD0      0x819c
++#define PL_RX1_START     0x81c8
++#define PL_RX1_END       0x81cc
++#define PL_RX1_READ      0x81d0
++#define PL_RX1_WRITE     0x81d4
++
++#define GEN_IDLE         BIT(2)
++#define GEN_TIMERS       BIT(3)
++#define TXRX_TX_DONE(ac) BIT(6 + (ac))
++#define TXRX_RX          BIT(16)
++
++#define TX_HD_PATTERN    0xcafebabe
++#define TX_PBD_PATTERN   0xcafefade
++#define RX_HD_PATTERN    0xbaadf00d
++#define RX_PBD_PATTERN   0xc0dedbad
++#define TX_STAT_DONE     BIT(31)
++#define TX_STAT_SUCCESS  BIT(23)
++
++#define RX_DESC_SIZE     156
++#define RX_PBD_SIZE      20
++#define RX_STAT_OK       BIT(13)
++#define RX_STAT_KEY_HIT  BIT(25)     /* key index in bits 24:15 */
++#define RX_STAT_CCMP     (3 << 2)    /* decryption type, bits 6:2 */
++
++#define TX_AIRTIME_NS    (50 * SCALE_US)
++
++#define INTC_SIZE        0x100
++#define INTC_SRC_RX      50
++#define INTC_SRC_TX      53
++#define INTC_SRC_GEN     54
++#define INTC_SRC_PROT    55
++#define TXRX_PROT_MASK   0x0000003f
++#define TXRX_TX_MASK     0x200017c0
++#define MAX_FRAME        2400
++
++struct BflbWifiState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mmio;
++    MemoryRegion intc_mmio;
++    qemu_irq irq;
++    uint64_t intc_unmask;
++    QEMUTimer *abs_timer;
++    QEMUTimer *tx_timer;
++    NICConf conf;
++    WifiAP *ap;
++    char *ssid;
++    char *passphrase;
++
++    uint32_t regs[WIFI_REGS / 4];
++    uint32_t keys[1024][11];
++    uint32_t timer_armed;       /* absolute timers waiting to fire */
++    uint32_t tx_pending;        /* ACs with descriptors to process */
++    uint32_t tx_last[4];        /* last descriptor processed per AC */
++};
++
++/* MAC register values the MAC software's range checks need. */
++static const struct {
++    hwaddr addr;
++    uint32_t val;
++} wifi_resets[] = {
++    { 0x00e4, 40 },             /* core clock 40 MHz; RF/chain delays 0 */
++    { 0x00d8, 0x40000000 },     /* bits 31:24 must exceed 10 */
++    /* Hardware features: WEP (5), TKIP (6), CCMP (7), GCMP (13) engines */
++    { 0x0004, BIT(5) | BIT(6) | BIT(7) | BIT(13) },
++};
++
++static uint32_t wifi_now_us(void)
++{
++    return qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
++}
++
++/* The interrupt controller's raw inputs from the MAC. */
++static uint64_t wifi_intc_raw(BflbWifiState *s)
++{
++    uint32_t *r = s->regs;
++    uint32_t txrx = r[R(PL_TXRX_STATUS)] & r[R(PL_TXRX_ENABLE)];
++    uint64_t raw = 0;
++
++    if (r[R(PL_GEN_STATUS)] & r[R(PL_GEN_ENABLE)]) {
++        raw |= 1ULL << INTC_SRC_GEN;
++    }
++    if (txrx & TXRX_TX_MASK) {
++        raw |= 1ULL << INTC_SRC_TX;
++    }
++    if (txrx & TXRX_PROT_MASK) {
++        raw |= 1ULL << INTC_SRC_PROT;
++    }
++    if (txrx & TXRX_RX) {
++        raw |= 1ULL << INTC_SRC_RX;
++    }
++    return raw;
++}
++
++static void wifi_update_irq(BflbWifiState *s)
++{
++    uint32_t *r = s->regs;
++
++    if (r[R(PL_TIMER_EVENTS)] & r[R(PL_TIMER_UNMASK)]) {
++        r[R(PL_GEN_STATUS)] |= GEN_TIMERS;
++    } else {
++        r[R(PL_GEN_STATUS)] &= ~GEN_TIMERS;
++    }
++    qemu_set_irq(s->irq, (wifi_intc_raw(s) & s->intc_unmask) != 0);
++}
++
++static uint64_t wifi_intc_read(void *opaque, hwaddr addr, unsigned size)
++{
++    BflbWifiState *s = opaque;
++    uint64_t raw = wifi_intc_raw(s), status = raw & s->intc_unmask;
++
++    switch (addr) {
++    case 0x00:
++        return (uint32_t)status;
++    case 0x04:
++        return status >> 32;
++    case 0x08:
++        return (uint32_t)raw;
++    case 0x0c:
++        return raw >> 32;
++    case 0x10:
++        return (uint32_t)s->intc_unmask;
++    case 0x14:
++        return s->intc_unmask >> 32;
++    case 0x40:
++        return status ? ctz64(status) : 0;
++    default:
++        return 0;
++    }
++}
++
++static void wifi_intc_write(void *opaque, hwaddr addr, uint64_t val,
++                            unsigned size)
++{
++    BflbWifiState *s = opaque;
++
++    switch (addr) {
++    case 0x10:
++        s->intc_unmask |= (uint32_t)val;
++        break;
++    case 0x14:
++        s->intc_unmask |= (uint64_t)(uint32_t)val << 32;
++        break;
++    case 0x18:
++        s->intc_unmask &= ~(uint64_t)(uint32_t)val;
++        break;
++    case 0x1c:
++        s->intc_unmask &= ~((uint64_t)(uint32_t)val << 32);
++        break;
++    default:
++        break;
++    }
++    wifi_update_irq(s);
++}
++
++static const MemoryRegionOps wifi_intc_ops = {
++    .read = wifi_intc_read,
++    .write = wifi_intc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++/* ---- absolute timers ---- */
++
++static void wifi_timers_check(BflbWifiState *s)
++{
++    uint32_t now = wifi_now_us();
++    int64_t next = -1;
++
++    for (int n = 0; n < ABS_TIMERS; n++) {
++        int32_t left;
++
++        if (!(s->timer_armed & BIT(n))) {
++            continue;
++        }
++        left = s->regs[R(CORE_ABS_TIMER0) + n] - now;
++        if (left <= 0) {
++            s->timer_armed &= ~BIT(n);
++            s->regs[R(PL_TIMER_EVENTS)] |= BIT(n);
++        } else if (next < 0 || left < next) {
++            next = left;
++        }
++    }
++    if (next >= 0) {
++        timer_mod(s->abs_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  next * SCALE_US);
++    } else {
++        timer_del(s->abs_timer);
++    }
++    wifi_update_irq(s);
++}
++
++static void wifi_abs_timer_cb(void *opaque)
++{
++    wifi_timers_check(opaque);
++}
++
++/* ---- key storage ---- */
++
++#define KEY_ADDR_LO  ((0x0bc - CORE_KEY0) / 4)
++#define KEY_ADDR_HI  ((0x0c0 - CORE_KEY0) / 4)
++
++static void wifi_key_search(BflbWifiState *s)
++{
++    uint32_t lo = s->regs[R(0x0bc)], hi = s->regs[R(0x0c0)] & 0xffff;
++    uint32_t *ctl = &s->regs[R(CORE_ENCR_CNTRL)];
++
++    *ctl &= ~(BIT(29) | BIT(28) | (0xff << 16));
++    for (int i = 0; i < 256; i++) {
++        if (s->keys[i][KEY_ADDR_LO] == lo &&
++            (s->keys[i][KEY_ADDR_HI] & 0xffff) == hi) {
++            *ctl |= i << 16;
++            return;
++        }
++    }
++    *ctl |= BIT(28);
++}
++
++static void wifi_key_access(BflbWifiState *s, uint32_t val)
++{
++    uint32_t *entry = s->keys[(val >> 16) & 0x3ff];
++    uint32_t *regs = &s->regs[R(CORE_KEY0)];
++
++    for (int i = 0; i < ARRAY_SIZE(s->keys[0]); i++) {
++        if (CORE_KEY0 + 4 * i == CORE_ENCR_CNTRL) {
++            continue;
++        }
++        if (val & BIT(30)) {
++            entry[i] = regs[i];
++        } else {
++            regs[i] = entry[i];
++        }
++    }
++    s->regs[R(CORE_ENCR_CNTRL)] &= ~(BIT(31) | BIT(30));
++}
++
++/* ---- transmit ---- */
++
++static uint32_t wifi_ld(hwaddr addr)
++{
++    uint32_t v = 0;
++
++    dma_memory_read(&address_space_memory, addr, &v, 4, MEMTXATTRS_UNSPECIFIED);
++    return le32_to_cpu(v);
++}
++
++static void wifi_st(hwaddr addr, uint32_t val)
++{
++    val = cpu_to_le32(val);
++    dma_memory_write(&address_space_memory, addr, &val, 4, MEMTXATTRS_UNSPECIFIED);
++}
++
++/* Append [start, end] (end inclusive) to the frame. */
++static size_t wifi_gather(uint8_t *f, size_t n, uint32_t start, uint32_t end)
++{
++    if (start && end >= start) {
++        size_t len = MIN((size_t)(end - start + 1), MAX_FRAME - n);
++
++        dma_memory_read(&address_space_memory, start, f + n, len,
++                        MEMTXATTRS_UNSPECIFIED);
++        n += len;
++    }
++    return n;
++}
++
++static void wifi_tx_one(BflbWifiState *s, uint32_t thd)
++{
++    g_autofree uint8_t *f = g_malloc(MAX_FRAME + 8);
++    uint32_t frmlen = wifi_ld(thd + 0x18) & 0xffff;
++    size_t n = wifi_gather(f, 0, wifi_ld(thd + 0x10), wifi_ld(thd + 0x14));
++
++    for (uint32_t pbd = wifi_ld(thd + 0x0c), i = 0;
++         pbd && wifi_ld(pbd) == TX_PBD_PATTERN && i < 64;
++         pbd = wifi_ld(pbd + 4), i++) {
++        n = wifi_gather(f, n, wifi_ld(pbd + 8), wifi_ld(pbd + 0xc));
++    }
++    /* frmlen counts the FCS and, for protected frames, the MIC. */
++    if (frmlen >= 4 && n > frmlen - 4) {
++        n = frmlen - 4;
++    }
++    if (n >= 24 && (lduw_le_p(f) & 0x4000) && n + 8 <= frmlen - 4) {
++        memset(f + n, 0, 8);
++        n += 8;
++    }
++    if (s->ap && n >= 24) {
++        wifi_ap_station_tx(s->ap, f, n, -1);
++    }
++    wifi_st(thd + 0x3c, wifi_ld(thd + 0x3c) | TX_STAT_DONE | TX_STAT_SUCCESS);
++}
++
++/* Transmit an AC's chain of frame exchanges from desc. */
++static void wifi_tx_chain(BflbWifiState *s, int ac, uint32_t desc)
++{
++    for (int i = 0; desc && i < 256; i++) {
++        if (wifi_ld(desc) != TX_HD_PATTERN) {
++            qemu_log_mask(LOG_GUEST_ERROR, "bflb.wifi: AC%d bad TX descriptor "
++                          "0x%08x\n", ac, desc);
++            break;
++        }
++        /* An aggregate's MPDUs follow nextmpdudesc. */
++        for (uint32_t mpdu = desc, j = 0; mpdu && j < 64; j++) {
++            if (wifi_ld(mpdu) != TX_HD_PATTERN) {
++                break;
++            }
++            wifi_tx_one(s, mpdu);
++            mpdu = (mpdu == desc && !wifi_ld(desc + 8)) ? 0 : wifi_ld(mpdu + 8);
++        }
++        s->tx_last[ac] = desc;
++        desc = wifi_ld(desc + 4);
++    }
++    s->regs[R(PL_TXRX_STATUS)] |= TXRX_TX_DONE(ac);
++}
++
++static void wifi_tx_cb(void *opaque)
++{
++    BflbWifiState *s = opaque;
++    uint32_t pending = s->tx_pending;
++
++    s->tx_pending = 0;
++    for (int ac = 0; ac < 4; ac++) {
++        if (pending & BIT(ac)) {
++            wifi_tx_chain(s, ac, s->regs[R(PL_TX_HEAD0) + ac]);
++        } else if ((pending & BIT(4 + ac)) && s->tx_last[ac]) {
++            wifi_tx_chain(s, ac, wifi_ld(s->tx_last[ac] + 4));
++        }
++    }
++    wifi_update_irq(s);
++}
++
++static void wifi_dma_set(BflbWifiState *s, uint32_t val)
++{
++    for (int ac = 0; ac < 4; ac++) {
++        if (val & BIT(9 + ac)) {
++            s->tx_pending |= BIT(ac);
++        }
++        if (val & BIT(4 + ac)) {
++            s->tx_pending |= BIT(4 + ac);
++        }
++    }
++    if (s->tx_pending) {
++        timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TX_AIRTIME_NS);
++    }
++}
++
++/* ---- receive ---- */
++
++/* A frame from the access point into RX buffer 1. */
++static void wifi_rx(void *opaque, const uint8_t *frame, size_t len, bool decrypted)
++{
++    BflbWifiState *s = opaque;
++    uint32_t *r = s->regs;
++    uint32_t start = r[R(PL_RX1_START)];
++    uint32_t end = r[R(PL_RX1_END)] + 4;        /* one past the buffer */
++    uint32_t rd = r[R(PL_RX1_READ)], wr = r[R(PL_RX1_WRITE)];
++    uint32_t phase = wr & BIT(31), pos = wr & ~BIT(31);
++    uint32_t rdpos = rd & ~BIT(31);
++    uint32_t frmlen = len + 4;                  /* FCS */
++    uint32_t body = RX_PBD_SIZE + ROUND_UP(frmlen, 4);
++    uint32_t desc, pbd, next, used, stat;
++    uint8_t d[RX_DESC_SIZE] = { 0 };
++    uint32_t now = wifi_now_us();
++
++    if (!start || end <= start) {
++        return;
++    }
++    /* The software skips to the start when a descriptor no longer fits. */
++    if (end - pos < RX_DESC_SIZE) {
++        pos = start;
++        phase ^= BIT(31);
++    }
++    desc = pos;
++    pbd = desc + RX_DESC_SIZE;
++    if (pbd + body > end) {
++        pbd = start;
++        phase ^= BIT(31);
++    }
++    next = pbd + body;
++    if (next == end) {
++        next = start;
++        phase ^= BIT(31);
++    }
++    /* Free space: the writer must not pass the reader. */
++    used = ((wr & BIT(31)) == (rd & BIT(31))) ? (wr & ~BIT(31)) - rdpos
++                                              : (end - rdpos) + ((wr & ~BIT(31)) - start);
++    if (used + RX_DESC_SIZE + body + RX_DESC_SIZE >= end - start) {
++        qemu_log_mask(LOG_GUEST_ERROR, "bflb.wifi: RX buffer full, frame dropped\n");
++        return;
++    }
++
++    stl_le_p(d + 0x14, RX_HD_PATTERN);
++    stl_le_p(d + 0x1c, pbd);                    /* first payload buffer */
++    stl_le_p(d + 0x24, pbd + RX_PBD_SIZE);      /* data start */
++    stl_le_p(d + 0x28, pbd + RX_PBD_SIZE + frmlen - 1);
++    stl_le_p(d + 0x30, frmlen);
++    stl_le_p(d + 0x34, now);                    /* TSF */
++    /* RX vector */
++    stl_le_p(d + 0x3c, 0x0b | (0xd8 << 8));
++    stl_le_p(d + 0x40, frmlen);
++    stat = RX_STAT_OK | (decrypted ? RX_STAT_CCMP : 0);
++    if (len >= 16) {
++        uint32_t lo = ldl_le_p(frame + 10), hi = lduw_le_p(frame + 14);
++
++        for (int i = 8; i < 256; i++) {
++            if (s->keys[i][KEY_ADDR_LO] == lo &&
++                (s->keys[i][KEY_ADDR_HI] & 0xffff) == hi) {
++                stat |= RX_STAT_KEY_HIT | (i << 15);
++                break;
++            }
++        }
++    }
++    stl_le_p(d + 0x54, stat);
++    dma_memory_write(&address_space_memory, desc, d, sizeof(d),
++                     MEMTXATTRS_UNSPECIFIED);
++
++    {
++        uint8_t b[RX_PBD_SIZE] = { 0 };
++        g_autofree uint8_t *payload = g_malloc0(ROUND_UP(frmlen, 4));
++
++        stl_le_p(b, RX_PBD_PATTERN);
++        stl_le_p(b + 8, pbd + RX_PBD_SIZE);
++        stl_le_p(b + 0xc, pbd + RX_PBD_SIZE + frmlen - 1);
++        stw_le_p(b + 0x10, 1);                  /* last buffer */
++        memcpy(payload, frame, len);
++        dma_memory_write(&address_space_memory, pbd, b, sizeof(b),
++                         MEMTXATTRS_UNSPECIFIED);
++        dma_memory_write(&address_space_memory, pbd + RX_PBD_SIZE, payload,
++                         ROUND_UP(frmlen, 4), MEMTXATTRS_UNSPECIFIED);
++    }
++    r[R(PL_RX1_WRITE)] = next | phase;
++    r[R(PL_TXRX_STATUS)] |= TXRX_RX;
++    wifi_update_irq(s);
++}
++
++/* ---- registers ---- */
++
++static void wifi_soft_reset(BflbWifiState *s)
++{
++    for (int i = 0; i < ARRAY_SIZE(wifi_resets); i++) {
++        s->regs[R(wifi_resets[i].addr)] = wifi_resets[i].val;
++    }
++}
++
++static uint64_t wifi_read(void *opaque, hwaddr addr, unsigned size)
++{
++    BflbWifiState *s = opaque;
++    uint64_t tsf = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
++
++    switch (addr) {
++    case CORE_MONOTONIC:
++        return wifi_now_us();
++    case PL_TSF_LO:
++        return (uint32_t)tsf;
++    case PL_TSF_HI:
++        return tsf >> 32;
++    case PL_DMA_STATUS1:
++        return 0;
++    default:
++        return s->regs[R(addr)];
++    }
++}
++
++static void wifi_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    BflbWifiState *s = opaque;
++    uint32_t *r = s->regs;
++
++    switch (addr) {
++    case CORE_STATE:
++        /* The MAC switches to the requested state at once. */
++        r[R(addr)] = (val & ~0xf) | ((val >> 4) & 0xf);
++        /* Every IDLE request ends with the idle interrupt. */
++        if (!((val >> 4) & 0xf)) {
++            r[R(PL_GEN_STATUS)] |= GEN_IDLE;
++        }
++        if (s->ap) {
++            wifi_ap_set_beaconing(s->ap, (val >> 4) & 0xf);
++        }
++        break;
++    case CORE_ENCR_CNTRL:
++        r[R(addr)] = val;
++        if (val & (BIT(31) | BIT(30))) {
++            wifi_key_access(s, val);
++        } else if (val & BIT(29)) {
++            wifi_key_search(s);
++        }
++        break;
++    case CORE_ABS_TIMER0 ... CORE_ABS_TIMER0 + 4 * (ABS_TIMERS - 1):
++        r[R(addr)] = val;
++        s->timer_armed |= BIT((addr - CORE_ABS_TIMER0) / 4);
++        wifi_timers_check(s);
++        return;
++    case PL_SOFT_RESET:
++        r[R(addr)] = 0;
++        wifi_soft_reset(s);
++        break;
++    case PL_GEN_ACK:
++        r[R(PL_GEN_STATUS)] &= ~val;
++        break;
++    case PL_TXRX_ACK:
++        r[R(PL_TXRX_STATUS)] &= ~val;
++        break;
++    case PL_TIMER_CLEAR:
++        r[R(PL_TIMER_EVENTS)] &= ~val;
++        break;
++    case PL_TIMER_UNMASK:
++        r[R(addr)] = val;
++        wifi_timers_check(s);
++        return;
++    case PL_DMA_SET:
++        wifi_dma_set(s, val);
++        break;
++    case PL_DMA_CLEAR:
++    case PL_GEN_STATUS:
++    case PL_TXRX_STATUS:
++    case PL_TIMER_EVENTS:
++    case CORE_MONOTONIC:
++        break;
++    default:
++        r[R(addr)] = val;
++        break;
++    }
++    wifi_update_irq(s);
++}
++
++static const MemoryRegionOps wifi_ops = {
++    .read = wifi_read,
++    .write = wifi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void wifi_realize(DeviceState *dev, Error **errp)
++{
++    BflbWifiState *s = BFLB_WIFI(dev);
++
++    memory_region_init_io(&s->mmio, OBJECT(dev), &wifi_ops, s, TYPE_BFLB_WIFI,
++                          WIFI_REGS);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mmio);
++    memory_region_init_io(&s->intc_mmio, OBJECT(dev), &wifi_intc_ops, s,
++                          "bflb.wifi-intc", INTC_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->intc_mmio);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    s->abs_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, wifi_abs_timer_cb, s);
++    s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, wifi_tx_cb, s);
++    qemu_macaddr_default_if_unset(&s->conf.macaddr);
++    s->ap = wifi_ap_new(s->ssid ? s->ssid : "QEMU",
++                        s->passphrase ? s->passphrase : "blikachu", 6,
++                        &s->conf, object_get_typename(OBJECT(dev)),
++                        &dev->mem_reentrancy_guard, wifi_rx, s);
++}
++
++static void wifi_reset(DeviceState *dev)
++{
++    BflbWifiState *s = BFLB_WIFI(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->tx_last, 0, sizeof(s->tx_last));
++    s->timer_armed = 0;
++    s->tx_pending = 0;
++    s->intc_unmask = 0;
++    timer_del(s->abs_timer);
++    timer_del(s->tx_timer);
++    wifi_soft_reset(s);
++    if (s->ap) {
++        wifi_ap_set_beaconing(s->ap, false);
++    }
++}
++
++static const Property wifi_properties[] = {
++    DEFINE_NIC_PROPERTIES(BflbWifiState, conf),
++    DEFINE_PROP_STRING("ssid", BflbWifiState, ssid),
++    DEFINE_PROP_STRING("passphrase", BflbWifiState, passphrase),
++};
++
++static void wifi_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = wifi_realize;
++    device_class_set_legacy_reset(dc, wifi_reset);
++    device_class_set_props(dc, wifi_properties);
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++}
++
++static const TypeInfo wifi_info = {
++    .name = TYPE_BFLB_WIFI,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(BflbWifiState),
++    .class_init = wifi_class_init,
++};
++
++static void wifi_register_types(void)
++{
++    type_register_static(&wifi_info);
++}
++
++type_init(wifi_register_types)
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index 3102587..4d6289f 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -71,3 +71,4 @@ stub_ss.add(files('rocker/rocker-stubs.c'))
+ system_ss.add(files('rocker/rocker-hmp-cmds.c'))
+ 
+ subdir('can')
++system_ss.add(when: 'CONFIG_BFLB_WIFI', if_true: files('bflb_wifi.c', 'wifi_ap.c'))
+diff --git a/hw/net/wifi_ap.c b/hw/net/wifi_ap.c
+new file mode 100644
+index 0000000..7453d17
+--- /dev/null
++++ b/hw/net/wifi_ap.c
+@@ -0,0 +1,559 @@
++/*
++ * An emulated 802.11 access point: one WPA2-PSK (CCMP) network for one
++ * station, bridged to a QEMU network backend.
++ *
++ * It beacons, answers probes, open-system authentication and association,
++ * runs the WPA2 4-way handshake as authenticator (PMK from the passphrase
++ * by PBKDF2, PTK by the 802.11 PRF, EAPOL-Key MICs with HMAC-SHA1 and the
++ * GTK wrapped with AES key wrap), then forwards data frames between the
++ * station and the backend as Ethernet frames.
++ *
++ * Over the virtual link protected frames are not encrypted: they carry a
++ * CCMP header and a zero MIC field, which the station's MAC model strips
++ * as its hardware would after decrypting.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qemu/bswap.h"
++#include "crypto/aes.h"
++#include "hw/net/wifi_ap.h"
++
++#define FC_PROTECTED   0x4000
++#define FC_TO_DS       0x0100
++#define FC_FROM_DS     0x0200
++
++#define BEACON_TU      100
++#define TU_NS          (1024 * SCALE_US)
++
++enum {
++    STA_NONE,
++    STA_AUTHENTICATED,
++    STA_ASSOCIATED,     /* 4-way handshake running */
++    STA_CONNECTED,      /* keys installed */
++};
++
++struct WifiAP {
++    NICState *nic;
++    WifiAPRxFn rx;
++    void *opaque;
++    QEMUTimer *beacon_timer;
++    bool beaconing;
++
++    char ssid[33];
++    int channel;
++    uint8_t bssid[6];
++    uint8_t pmk[32];
++    uint8_t gtk[16];
++    uint16_t seq;
++    uint64_t pn;
++
++    int state;
++    uint8_t sta[6];
++    uint64_t replay;
++    uint8_t anonce[32];
++    uint8_t snonce[32];
++    uint8_t ptk[48];    /* KCK, KEK, TK */
++};
++
++/* WPA2-PSK with CCMP for pairwise and group traffic. */
++static const uint8_t rsn_ie[] = {
++    0x30, 0x14, 0x01, 0x00,
++    0x00, 0x0f, 0xac, 0x04,                 /* group: CCMP */
++    0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,     /* pairwise: CCMP */
++    0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,     /* AKM: PSK */
++    0x0c, 0x00,
++};
++
++/* 1, 2, 5.5, 11, 6, 12, 24, 48 Mb/s */
++static const uint8_t rates_ie[] = {
++    0x01, 0x08, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30, 0x60,
++};
++
++/* ---- crypto ---- */
++
++static void hmac_sha1(const uint8_t *key, size_t klen, const uint8_t *const *parts,
++                      const size_t *lens, int n, uint8_t out[20])
++{
++    GHmac *h = g_hmac_new(G_CHECKSUM_SHA1, key, klen);
++    gsize olen = 20;
++
++    for (int i = 0; i < n; i++) {
++        g_hmac_update(h, parts[i], lens[i]);
++    }
++    g_hmac_get_digest(h, out, &olen);
++    g_hmac_unref(h);
++}
++
++static void pbkdf2_sha1(const char *pass, const uint8_t *salt, size_t slen,
++                        int iterations, uint8_t *out, size_t outlen)
++{
++    for (uint32_t block = 1; outlen; block++) {
++        uint8_t be[4], u[20], t[20];
++        const uint8_t *p[2] = { salt, be };
++        size_t l[2] = { slen, 4 };
++        size_t n = MIN(outlen, sizeof(t));
++
++        stl_be_p(be, block);
++        hmac_sha1((const uint8_t *)pass, strlen(pass), p, l, 2, u);
++        memcpy(t, u, 20);
++        for (int i = 1; i < iterations; i++) {
++            const uint8_t *q[1] = { u };
++            size_t ql[1] = { 20 };
++
++            hmac_sha1((const uint8_t *)pass, strlen(pass), q, ql, 1, u);
++            for (int j = 0; j < 20; j++) {
++                t[j] ^= u[j];
++            }
++        }
++        memcpy(out, t, n);
++        out += n;
++        outlen -= n;
++    }
++}
++
++/* IEEE 802.11 PRF (HMAC-SHA1): key, label, data -> len bytes. */
++static void prf_sha1(const uint8_t *key, size_t klen, const char *label,
++                     const uint8_t *data, size_t dlen, uint8_t *out, size_t len)
++{
++    for (uint8_t i = 0; len; i++) {
++        uint8_t zero = 0, digest[20];
++        const uint8_t *p[4] = { (const uint8_t *)label, &zero, data, &i };
++        size_t l[4] = { strlen(label), 1, dlen, 1 };
++        size_t n = MIN(len, sizeof(digest));
++
++        hmac_sha1(key, klen, p, l, 4, digest);
++        memcpy(out, digest, n);
++        out += n;
++        len -= n;
++    }
++}
++
++/* RFC 3394 AES key wrap: n 64-bit blocks of plaintext -> n + 1 blocks. */
++static void aes_wrap(const uint8_t kek[16], const uint8_t *plain, size_t n,
++                     uint8_t *out)
++{
++    AES_KEY key;
++    uint8_t a[8], b[16], *r = out + 8;
++
++    AES_set_encrypt_key(kek, 128, &key);
++    memset(a, 0xa6, 8);
++    memcpy(r, plain, 8 * n);
++    for (int j = 0; j <= 5; j++) {
++        for (size_t i = 1; i <= n; i++) {
++            uint64_t t = n * j + i;
++
++            memcpy(b, a, 8);
++            memcpy(b + 8, r + 8 * (i - 1), 8);
++            AES_encrypt(b, b, &key);
++            memcpy(a, b, 8);
++            for (int k = 0; k < 8; k++) {
++                a[7 - k] ^= t >> (8 * k);
++            }
++            memcpy(r + 8 * (i - 1), b + 8, 8);
++        }
++    }
++    memcpy(out, a, 8);
++}
++
++/* ---- frames ---- */
++
++static size_t ap_header(WifiAP *ap, uint8_t *f, uint16_t fc, const uint8_t *a1,
++                        const uint8_t *a2, const uint8_t *a3)
++{
++    stw_le_p(f, fc);
++    stw_le_p(f + 2, 0);
++    memcpy(f + 4, a1, 6);
++    memcpy(f + 10, a2, 6);
++    memcpy(f + 16, a3, 6);
++    stw_le_p(f + 22, (ap->seq++ & 0xfff) << 4);
++    return 24;
++}
++
++static size_t ap_ie(uint8_t *p, uint8_t id, const void *data, size_t len)
++{
++    p[0] = id;
++    p[1] = len;
++    memcpy(p + 2, data, len);
++    return len + 2;
++}
++
++/* Beacon and probe response body: timestamp, interval, capabilities, IEs. */
++static size_t ap_bss_body(WifiAP *ap, uint8_t *p, bool beacon)
++{
++    size_t n = 0;
++    uint8_t ch = ap->channel;
++    static const uint8_t tim[] = { 0, 1, 0, 0 };
++
++    stq_le_p(p, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
++    stw_le_p(p + 8, BEACON_TU);
++    stw_le_p(p + 10, 0x0411);   /* ESS, privacy, short slot time */
++    n = 12;
++    n += ap_ie(p + n, 0, ap->ssid, strlen(ap->ssid));
++    memcpy(p + n, rates_ie, sizeof(rates_ie));
++    n += sizeof(rates_ie);
++    n += ap_ie(p + n, 3, &ch, 1);
++    if (beacon) {
++        n += ap_ie(p + n, 5, tim, sizeof(tim));
++    }
++    memcpy(p + n, rsn_ie, sizeof(rsn_ie));
++    return n + sizeof(rsn_ie);
++}
++
++static void ap_send(WifiAP *ap, const uint8_t *f, size_t len, bool decrypted)
++{
++    ap->rx(ap->opaque, f, len, decrypted);
++}
++
++static void ap_beacon(void *opaque)
++{
++    WifiAP *ap = opaque;
++    static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++    uint8_t f[256];
++    size_t n = ap_header(ap, f, 0x0080, bcast, ap->bssid, ap->bssid);
++
++    n += ap_bss_body(ap, f + n, true);
++    ap_send(ap, f, n, false);
++    timer_mod(ap->beacon_timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BEACON_TU * TU_NS);
++}
++
++void wifi_ap_set_beaconing(WifiAP *ap, bool on)
++{
++    if (on && !ap->beaconing) {
++        timer_mod(ap->beacon_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BEACON_TU * TU_NS);
++    } else if (!on) {
++        timer_del(ap->beacon_timer);
++    }
++    ap->beaconing = on;
++}
++
++/*
++ * A data frame to the station: LLC/SNAP and the payload, protected once
++ * the pairwise keys are installed (or for group traffic, the group key).
++ */
++static void ap_send_data(WifiAP *ap, const uint8_t *da, const uint8_t *sa,
++                         uint16_t ethertype, const uint8_t *payload, size_t len,
++                         bool protect)
++{
++    g_autofree uint8_t *f = g_malloc(len + 64);
++    uint16_t fc = 0x0008 | FC_FROM_DS | (protect ? FC_PROTECTED : 0);
++    size_t n = ap_header(ap, f, fc, da, ap->bssid, sa);
++    static const uint8_t snap[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
++
++    if (protect) {
++        uint64_t pn = ++ap->pn;
++        uint8_t keyid = (da[0] & 1) ? 1 : 0;
++
++        f[n + 0] = pn;
++        f[n + 1] = pn >> 8;
++        f[n + 2] = 0;
++        f[n + 3] = 0x20 | (keyid << 6);    /* ExtIV */
++        for (int i = 0; i < 4; i++) {
++            f[n + 4 + i] = pn >> (16 + 8 * i);
++        }
++        n += 8;
++    }
++    memcpy(f + n, snap, sizeof(snap));
++    stw_be_p(f + n + 6, ethertype);
++    n += 8;
++    memcpy(f + n, payload, len);
++    n += len;
++    if (protect) {
++        memset(f + n, 0, 8);    /* MIC field */
++        n += 8;
++    }
++    ap_send(ap, f, n, protect);
++}
++
++/* ---- WPA2 4-way handshake (authenticator) ---- */
++
++#define KEYINFO_VER_AES_SHA1 0x0002
++#define KEYINFO_PAIRWISE     0x0008
++#define KEYINFO_INSTALL      0x0040
++#define KEYINFO_ACK          0x0080
++#define KEYINFO_MIC          0x0100
++#define KEYINFO_SECURE       0x0200
++#define KEYINFO_ENC_DATA     0x1000
++#define EAPOL_KEY_HDR        99     /* EAPOL header (4) + key frame to data length */
++
++static void ap_eapol_key(WifiAP *ap, uint16_t info, const uint8_t *data, size_t dlen)
++{
++    uint8_t k[256] = { 0 };
++    size_t len = EAPOL_KEY_HDR + dlen;
++
++    k[0] = 2;                       /* 802.1X-2004 */
++    k[1] = 3;                       /* EAPOL-Key */
++    stw_be_p(k + 2, len - 4);
++    k[4] = 2;                       /* RSN key descriptor */
++    stw_be_p(k + 5, info);
++    stw_be_p(k + 7, 16);            /* CCMP key length */
++    stq_be_p(k + 9, ap->replay);
++    memcpy(k + 17, ap->anonce, 32);
++    stw_be_p(k + 97, dlen);
++    memcpy(k + 99, data, dlen);
++    if (info & KEYINFO_MIC) {
++        uint8_t mic[20];
++        const uint8_t *p[1] = { k };
++        size_t l[1] = { len };
++
++        hmac_sha1(ap->ptk, 16, p, l, 1, mic);
++        memcpy(k + 81, mic, 16);
++    }
++    ap_send_data(ap, ap->sta, ap->bssid, 0x888e, k, len, false);
++}
++
++static void ap_handshake_start(WifiAP *ap)
++{
++    for (int i = 0; i < 32; i++) {
++        ap->anonce[i] = g_random_int();
++    }
++    ap->replay++;
++    ap_eapol_key(ap, KEYINFO_VER_AES_SHA1 | KEYINFO_PAIRWISE | KEYINFO_ACK, NULL, 0);
++}
++
++static void ap_derive_ptk(WifiAP *ap)
++{
++    uint8_t data[76];
++    bool sta_first = memcmp(ap->sta, ap->bssid, 6) < 0;
++    bool snonce_first = memcmp(ap->snonce, ap->anonce, 32) < 0;
++
++    memcpy(data, sta_first ? ap->sta : ap->bssid, 6);
++    memcpy(data + 6, sta_first ? ap->bssid : ap->sta, 6);
++    memcpy(data + 12, snonce_first ? ap->snonce : ap->anonce, 32);
++    memcpy(data + 44, snonce_first ? ap->anonce : ap->snonce, 32);
++    prf_sha1(ap->pmk, 32, "Pairwise key expansion", data, sizeof(data),
++             ap->ptk, sizeof(ap->ptk));
++}
++
++static bool ap_mic_ok(WifiAP *ap, const uint8_t *k, size_t len)
++{
++    g_autofree uint8_t *copy = g_memdup2(k, len);
++    uint8_t mic[20];
++    const uint8_t *p[1] = { copy };
++    size_t l[1] = { len };
++
++    memset(copy + 81, 0, 16);
++    hmac_sha1(ap->ptk, 16, p, l, 1, mic);
++    return memcmp(mic, k + 81, 16) == 0;
++}
++
++static void ap_eapol_rx(WifiAP *ap, const uint8_t *k, size_t len)
++{
++    uint16_t info;
++
++    if (len < EAPOL_KEY_HDR || k[1] != 3 || k[4] != 2) {
++        return;
++    }
++    info = lduw_be_p(k + 5);
++    if (ldq_be_p(k + 9) != ap->replay || !(info & KEYINFO_MIC)) {
++        return;
++    }
++    if (!(info & KEYINFO_SECURE)) {
++        /* Message 2: SNonce. A wrong passphrase fails the MIC check. */
++        uint8_t kd[64], wrapped[72];
++        size_t n = 0;
++
++        memcpy(ap->snonce, k + 17, 32);
++        ap_derive_ptk(ap);
++        if (!ap_mic_ok(ap, k, len)) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "wifi-ap: 4-way message 2 MIC mismatch (passphrase?)\n");
++            return;
++        }
++        memcpy(kd, rsn_ie, sizeof(rsn_ie));
++        n = sizeof(rsn_ie);
++        kd[n++] = 0xdd;                 /* GTK KDE, key ID 1, Tx */
++        kd[n++] = 22;
++        kd[n++] = 0x00;
++        kd[n++] = 0x0f;
++        kd[n++] = 0xac;
++        kd[n++] = 0x01;
++        kd[n++] = 0x01;
++        kd[n++] = 0x00;
++        memcpy(kd + n, ap->gtk, 16);
++        n += 16;
++        if (n % 8) {
++            kd[n++] = 0xdd;
++            while (n % 8) {
++                kd[n++] = 0;
++            }
++        }
++        aes_wrap(ap->ptk + 16, kd, n / 8, wrapped);
++        ap->replay++;
++        ap_eapol_key(ap, KEYINFO_VER_AES_SHA1 | KEYINFO_PAIRWISE | KEYINFO_INSTALL |
++                     KEYINFO_ACK | KEYINFO_MIC | KEYINFO_SECURE | KEYINFO_ENC_DATA,
++                     wrapped, n + 8);
++    } else if (ap_mic_ok(ap, k, len)) {
++        /* Message 4: the station has installed its keys. */
++        ap->state = STA_CONNECTED;
++        qemu_log_mask(LOG_UNIMP, "wifi-ap: station connected\n");
++    }
++}
++
++/* ---- station frames ---- */
++
++static void ap_mgmt_rx(WifiAP *ap, const uint8_t *f, size_t len)
++{
++    uint16_t subtype = (lduw_le_p(f) >> 4) & 0xf;
++    const uint8_t *sa = f + 10;
++    uint8_t r[256];
++    size_t n;
++
++    if (memcmp(f + 4, ap->bssid, 6) && subtype != 4) {
++        return;     /* not for this AP (probes may be broadcast) */
++    }
++    switch (subtype) {
++    case 4:                                         /* probe request */
++        n = ap_header(ap, r, 0x0050, sa, ap->bssid, ap->bssid);
++        n += ap_bss_body(ap, r + n, false);
++        ap_send(ap, r, n, false);
++        break;
++    case 11:                                        /* authentication */
++        n = ap_header(ap, r, 0x00b0, sa, ap->bssid, ap->bssid);
++        stw_le_p(r + n, 0);         /* open system */
++        stw_le_p(r + n + 2, 2);
++        stw_le_p(r + n + 4, 0);     /* success */
++        n += 6;
++        memcpy(ap->sta, sa, 6);
++        ap->state = STA_AUTHENTICATED;
++        ap_send(ap, r, n, false);
++        break;
++    case 0:                                         /* association request */
++    case 2:                                         /* reassociation request */
++        if (ap->state < STA_AUTHENTICATED || memcmp(sa, ap->sta, 6)) {
++            return;
++        }
++        n = ap_header(ap, r, subtype == 0 ? 0x0010 : 0x0030, sa, ap->bssid,
++                      ap->bssid);
++        stw_le_p(r + n, 0x0411);
++        stw_le_p(r + n + 2, 0);     /* success */
++        stw_le_p(r + n + 4, 0xc001);
++        n += 6;
++        memcpy(r + n, rates_ie, sizeof(rates_ie));
++        n += sizeof(rates_ie);
++        ap->state = STA_ASSOCIATED;
++        ap_send(ap, r, n, false);
++        ap_handshake_start(ap);
++        break;
++    case 10:                                        /* disassociation */
++    case 12:                                        /* deauthentication */
++        if (!memcmp(sa, ap->sta, 6)) {
++            ap->state = STA_NONE;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static void ap_data_rx(WifiAP *ap, const uint8_t *f, size_t len)
++{
++    uint16_t fc = lduw_le_p(f);
++    size_t hdr = 24 + ((fc & 0x0080) ? 2 : 0);     /* QoS control */
++    size_t tail = 0;
++    const uint8_t *p;
++    uint16_t ethertype;
++    uint8_t *eth;
++
++    if (!(fc & FC_TO_DS) || (fc & FC_FROM_DS) || memcmp(f + 10, ap->sta, 6) ||
++        ap->state < STA_ASSOCIATED || (fc & 0x0040)) {
++        return;     /* not from our station, or a null frame */
++    }
++    if (fc & FC_PROTECTED) {
++        hdr += 8;
++        tail = 8;
++    }
++    if (len < hdr + 8 + tail) {
++        return;
++    }
++    p = f + hdr;
++    len -= hdr + tail;
++    if (p[0] != 0xaa || p[1] != 0xaa || p[2] != 0x03) {
++        return;
++    }
++    ethertype = lduw_be_p(p + 6);
++    if (ethertype == 0x888e) {
++        ap_eapol_rx(ap, p + 8, len - 8);
++        return;
++    }
++    if (ap->state != STA_CONNECTED) {
++        return;
++    }
++    eth = g_malloc(len + 6);
++    memcpy(eth, f + 16, 6);         /* DA = address 3 */
++    memcpy(eth + 6, f + 10, 6);     /* SA = address 2 */
++    memcpy(eth + 12, p + 6, len - 6);
++    qemu_send_packet(qemu_get_queue(ap->nic), eth, len + 6);
++    /* A backend replying from within the send queues its answer. */
++    qemu_flush_queued_packets(qemu_get_queue(ap->nic));
++    g_free(eth);
++}
++
++void wifi_ap_station_tx(WifiAP *ap, const uint8_t *f, size_t len, int channel)
++{
++    uint16_t fc;
++
++    if (len < 24 || (channel >= 0 && channel != ap->channel)) {
++        return;
++    }
++    fc = lduw_le_p(f);
++    switch ((fc >> 2) & 3) {
++    case 0:
++        ap_mgmt_rx(ap, f, len);
++        break;
++    case 2:
++        ap_data_rx(ap, f, len);
++        break;
++    default:
++        break;
++    }
++}
++
++/* ---- network backend ---- */
++
++static ssize_t ap_receive(NetClientState *nc, const uint8_t *buf, size_t size)
++{
++    WifiAP *ap = qemu_get_nic_opaque(nc);
++
++    /* Frames for a station that is not connected are dropped. */
++    if (ap->state != STA_CONNECTED || size < 14) {
++        return size;
++    }
++    if (!(buf[0] & 1) && memcmp(buf, ap->sta, 6)) {
++        return size;
++    }
++    ap_send_data(ap, buf, buf + 6, lduw_be_p(buf + 12), buf + 14, size - 14, true);
++    return size;
++}
++
++static NetClientInfo ap_net_info = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .receive = ap_receive,
++};
++
++WifiAP *wifi_ap_new(const char *ssid, const char *passphrase, int channel,
++                    NICConf *conf, const char *nic_model,
++                    MemReentrancyGuard *guard, WifiAPRxFn rx, void *opaque)
++{
++    WifiAP *ap = g_new0(WifiAP, 1);
++
++    g_strlcpy(ap->ssid, ssid, sizeof(ap->ssid));
++    ap->channel = channel;
++    ap->rx = rx;
++    ap->opaque = opaque;
++    memcpy(ap->bssid, conf->macaddr.a, 6);
++    pbkdf2_sha1(passphrase, (const uint8_t *)ssid, strlen(ssid), 4096,
++                ap->pmk, sizeof(ap->pmk));
++    for (int i = 0; i < 16; i++) {
++        ap->gtk[i] = g_random_int();
++    }
++    ap->nic = qemu_new_nic(&ap_net_info, conf, nic_model, NULL, guard, ap);
++    ap->beacon_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ap_beacon, ap);
++    return ap;
++}
+diff --git a/include/hw/net/wifi_ap.h b/include/hw/net/wifi_ap.h
+new file mode 100644
+index 0000000..cf835bc
+--- /dev/null
++++ b/include/hw/net/wifi_ap.h
+@@ -0,0 +1,37 @@
++/*
++ * An emulated 802.11 access point: one WPA2-PSK (CCMP) network whose
++ * traffic is bridged to a QEMU network backend.
++ *
++ * The radio link is virtual. Frames cross it in plaintext; protected
++ * frames carry their CCMP header and an 8-byte MIC field, so a station's
++ * MAC model only has to report them as decrypted.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_NET_WIFI_AP_H
++#define HW_NET_WIFI_AP_H
++
++#include "net/net.h"
++
++typedef struct WifiAP WifiAP;
++
++/* Deliver one 802.11 frame (no FCS) to the station's receiver. */
++typedef void (*WifiAPRxFn)(void *opaque, const uint8_t *frame, size_t len,
++                           bool decrypted);
++
++WifiAP *wifi_ap_new(const char *ssid, const char *passphrase, int channel,
++                    NICConf *conf, const char *nic_model,
++                    MemReentrancyGuard *guard, WifiAPRxFn rx, void *opaque);
++
++/*
++ * A frame (no FCS) the station transmitted on the given channel. A
++ * protected frame still holds its CCMP header and MIC field.
++ */
++void wifi_ap_station_tx(WifiAP *ap, const uint8_t *frame, size_t len,
++                        int channel);
++
++/* Start or stop beacons (the station's receiver is up). */
++void wifi_ap_set_beaconing(WifiAP *ap, bool on);
++
++#endif

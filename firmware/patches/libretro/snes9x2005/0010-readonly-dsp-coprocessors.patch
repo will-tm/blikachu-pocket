@@ -1,0 +1,39 @@
+--- a/source/memmap.c
++++ b/source/memmap.c
+@@ -1263,8 +1263,34 @@
+    ParseSNESHeader(RomHeader);
+ 
+ #ifdef SNES_READONLY_ROM
+-   SetDSP = NULL;
+-   GetDSP = NULL;
++   /* DSP coprocessors need only their I/O window mapped; the validator
++    * admits cartridge types 3-5 (DSP) besides plain ROM/RAM/battery. */
++   if (Memory.ROMType == 0x03)
++      Settings.DSP = Memory.ROMSpeed == 0x30 ? 4 : 1;
++   else if (Memory.ROMType == 0x05)
++      Settings.DSP = Memory.ROMSpeed == 0x20 ? 2 :
++            (Memory.ROMSpeed == 0x30 && RomHeader[0x2a] == 0xb2) ? 3 : 1;
++   switch (Settings.DSP)
++   {
++      case 1:
++         SetDSP = &DSP1SetByte;
++         GetDSP = &DSP1GetByte;
++         break;
++      case 2:
++         SetDSP = &DSP2SetByte;
++         GetDSP = &DSP2GetByte;
++         break;
++      case 4:
++         SetDSP = &DSP4SetByte;
++         GetDSP = &DSP4GetByte;
++         break;
++      default:
++         SetDSP = NULL;
++         GetDSP = NULL;
++         break;
++   }
++   if (!Settings.ForceNoDSP1 && Settings.DSP)
++      Settings.DSP1Master = true;
+    if (Memory.HiROM)
+       HiROMMap();
+    else

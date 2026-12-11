@@ -1,0 +1,1481 @@
+From bb5994f8f72e073cc1ed7d4e71200cfa6e6667d8 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:00:28 -0500
+Subject: [PATCH 11/11] hw/riscv: add the BLikachu Pocket (BL618) machine
+
+E907 hart with ECLIC, CLINT timer and software interrupt, OCRAM/WRAM
+with the non-cacheable alias, retention RAM, 4 MiB PSRAM and the 64 MiB
+W25Q512JV (-drive if=mtd) behind both XIP windows.
+
+A mask-ROM stub performs the BootROM handoff: an ISP request in HBN_RSV2
+or a missing BFNP header waits; otherwise it sets the XIP offset to
+group_image_offset and jumps to the M0 boot entry.
+
+Board and SoC behaviour:
+- SF_CTRL: XIP offsets and the serial-AHB command interface to the
+  flash (JEDEC ID, status registers, 4-byte mode, SFDP, reads, page
+  program, erases), written through to a writable 64 MiB image.
+- GLB: GPIO levels (board drive, pin output, pull), pin interrupts on
+  edges and levels, chip reset through SWRST_CFG2. Buttons btn-* drive
+  their pins low; gpio-levels reads every pin.
+- Power: the GPIO19/GPIO33 power latch powers the board off when it
+  releases; usb-power drives the charger's PG and STAT1 low;
+  battery-mv sets VBAT on the GPADC's divided input.
+- HBN registers survive chip resets.
+- SPI0 with the ST7789V (D/C GPIO26, reset GPIO27, TE GPIO20), DMA0,
+  PWM0 (backlight channel 0, buzzer channel 2 to the "audio" chardev).
+- GPADC conversions through AON and GPIP.
+- eFuse read cycle: a 512-byte dump (efuse=FILE) or fuses for this
+  part: a locally administered Wi-Fi MAC address, 4 MiB built-in PSRAM
+  and its DQS trim.
+- PSRAM controller: configuration access to the built-in HyperRAM.
+- RF: LO frequency counter and calibration estimators.
+- Wi-Fi: the BL61x MAC with the emulated access point on CLIC 70,
+  bridged to -nic (user networking by default).
+- USB: core soft reset.
+Everything else in the peripheral space reads back what was written.
+---
+ hw/riscv/Kconfig     |   15 +
+ hw/riscv/blikachu.c  | 1394 ++++++++++++++++++++++++++++++++++++++++++
+ hw/riscv/meson.build |    1 +
+ 3 files changed, 1410 insertions(+)
+ create mode 100644 hw/riscv/blikachu.c
+
+diff --git a/hw/riscv/Kconfig b/hw/riscv/Kconfig
+index 0222c93..b06d0d5 100644
+--- a/hw/riscv/Kconfig
++++ b/hw/riscv/Kconfig
+@@ -78,6 +78,21 @@ config SHAKTI_C
+     select SIFIVE_PLIC
+     select UNIMP
+ 
++config BLIKACHU
++    bool
++    default y
++    depends on RISCV32
++    select RISCV_ACLINT
++    select RISCV_ECLIC
++    select BFLB_UART
++    select BFLB_REGS
++    select BFLB_SPI
++    select BFLB_DMA
++    select ST7789V
++    select BFLB_PWM
++    select BFLB_WIFI
++    select SSI
++
+ config SIFIVE_E
+     bool
+     default y
+diff --git a/hw/riscv/blikachu.c b/hw/riscv/blikachu.c
+new file mode 100644
+index 0000000..37e32a3
+--- /dev/null
++++ b/hw/riscv/blikachu.c
+@@ -0,0 +1,1394 @@
++/*
++ * BLikachu Pocket: Bouffalo Lab BL618 (XuanTie E907) handheld.
++ *
++ * The flash image is the whole W25Q512JV (-drive if=mtd). The chip's own
++ * BootROM (bootrom=FILE, a 128 KiB dump) boots it: eFuse boot
++ * configuration, boot header checks, the image's SHA-256 through the
++ * security engine, then the header's entry. The image is never modified.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/core/boards.h"
++#include "hw/core/loader.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/riscv/riscv_hart.h"
++#include "hw/ssi/ssi.h"
++#include "hw/core/irq.h"
++#include "hw/intc/riscv_aclint.h"
++#include "hw/intc/riscv_eclic.h"
++#include "hw/misc/bflb_regs.h"
++#include "target/riscv/cpu.h"
++#include "system/address-spaces.h"
++#include "system/block-backend.h"
++#include "system/blockdev.h"
++#include "system/reset.h"
++#include "system/runstate.h"
++#include "system/system.h"
++#include "chardev/char.h"
++#include "chardev/char-fe.h"
++#include "net/net.h"
++
++#define TYPE_BLIKACHU_MACHINE MACHINE_TYPE_NAME("blikachu")
++OBJECT_DECLARE_SIMPLE_TYPE(BlikachuState, BLIKACHU_MACHINE)
++
++enum {
++    BL618_BOOTROM   = 0x90000000,
++    BL618_OCRAM     = 0x62fc0000,  /* 320 KiB OCRAM + 160 KiB WRAM */
++    BL618_OCRAM_NC  = 0x22fc0000,  /* non-cacheable alias */
++    BL618_OCRAM_LO  = 0x60fc0000,  /* aliases before the bus remap, as */
++    BL618_OCRAM_LO_NC = 0x20fc0000, /* the BootROM uses them */
++    BL618_SRAM_SIZE = 0x78000,
++    BL618_PERIPH    = 0x20000000,
++    BL618_GLB       = 0x20000000,
++    BL618_RETRAM    = 0x20010000,
++    BL618_UART0     = 0x2000a000,
++    BL618_UART1     = 0x2000a100,
++    BL618_SPI0      = 0x2000a200,
++    BL618_PWM0      = 0x2000a400,
++    BL618_DMA0      = 0x2000c000,
++    BL618_SF_CTRL   = 0x2000b000,
++    BL618_EF_CTRL   = 0x20056000,
++    BL618_SEC_ENG   = 0x20004000,
++    BL618_PSRAM_CTRL = 0x20052000,
++    BL618_HBN       = 0x2000f000,
++    BL618_RF        = 0x20001000,
++    BL618_GPIP      = 0x20002000,
++    BL618_USB       = 0x20072000,
++    BL618_WIFI      = 0x24000000,  /* MAC, PHY and RF */
++    BL618_WIFI_MAC  = 0x24b00000,
++    BL618_WIFI_INTC = 0x24910000,
++    BL618_XIP0      = 0xa0000000,
++    BL618_XIP1      = 0xa4000000,
++    BL618_PSRAM     = 0xa8000000,
++    BL618_CLINT     = 0xe0000000,
++    BL618_ECLIC     = 0xe0800000,
++    BL618_SYSMAP    = 0xeffff000,
++};
++
++#define BL618_FLASH_SIZE  (64 * MiB)
++#define BL618_PSRAM_SIZE  (4 * MiB)
++#define BL618_NUM_IRQS    80
++#define BL618_MTIME_HZ    1000000
++#define BL618_NUM_GPIOS   35
++
++#define IRQ_MSIP   3
++#define IRQ_MTIP   7
++#define IRQ_UART0  44
++#define IRQ_UART1  45
++#define IRQ_DMA0   31
++#define IRQ_GPIO   60
++#define IRQ_WIFI   70
++#define IRQ_SPI0   43
++
++/* Board GPIOs */
++#define GPIO_LCD_TE    20
++#define GPIO_LCD_DC    26
++#define GPIO_LCD_RESET 27
++
++/* SF_CTRL: serial-AHB command interface, data buffer, XIP offsets */
++#define SF_IF_SAHB_0      0x08
++#define SF_IF_SAHB_1      0x0c
++#define SF_IF_SAHB_2      0x10
++#define SF_IF_BUSY        BIT(0)
++#define SF_IF_TRIG        BIT(1)
++#define SF_BUF            0x600
++#define SF_BUF_SIZE       1024
++#define SF_ID0_OFFSET     0xa0
++#define SF_ID1_OFFSET     0xa4
++
++struct BlikachuState {
++    MachineState parent_obj;
++
++    RISCVHartArrayState cpus;
++    DeviceState *eclic;
++    MemoryRegion sram;
++    MemoryRegion sram_nc;
++    MemoryRegion sram_lo;
++    MemoryRegion sram_lo_nc;
++    MemoryRegion cpuid;
++    MemoryRegion retram;
++    MemoryRegion bootrom;
++    MemoryRegion flash;
++    MemoryRegion xip0;
++    MemoryRegion xip1;
++    MemoryRegion xip0_lo;   /* windows before the bus remap */
++    MemoryRegion xip1_lo;
++    MemoryRegion psram_lo;
++    MemoryRegion psram;
++    MemoryRegion sysmap;
++    BflbRegsState *glb;
++    BflbRegsState *aon;     /* HBN/AON page, holds the GPADC configuration */
++    uint32_t battery_mv;
++    unsigned adc_scan_pos;
++    BlockBackend *flash_blk;
++    bool flash_writable;
++    uint8_t flash_sr[3];    /* W25Q512JV status registers 1-3 */
++    BflbRegsState *sf_ctrl;
++    BflbRegsState *ef_ctrl;
++    uint32_t sha_state[8];  /* security engine SHA-256/224 chaining value */
++    int8_t pin_drive[BL618_NUM_GPIOS];  /* -1 floating, else level */
++    uint64_t pin_levels;                /* last levels seen by listeners */
++    uint64_t gpio_prev;                 /* levels at the last evaluation */
++    uint64_t gpio_int_stat;             /* latched pin interrupts */
++    qemu_irq gpio_irq;
++    qemu_irq pin_out[BL618_NUM_GPIOS];  /* board parts a pin drives */
++    uint32_t efuse[128];  /* 512-byte fuse array */
++    char *efuse_file;
++    char *bootrom_file;
++    DeviceState *dma0;
++    CharFrontend audio;   /* buzzer level, 20 kHz, 0-255 per sample */
++    uint32_t wo_sum;      /* GPIO FIFO slots summed into the next sample */
++    uint32_t wo_slots;
++    uint8_t wo_buf[256];
++    uint32_t wo_len;
++};
++
++/*
++ * Translated code is keyed by RAM address, so moving the window needs no
++ * TB flush: the TLB refill after the commit fetches through the new offset.
++ */
++static void sf_ctrl_set_xip(MemoryRegion *xip, uint32_t off)
++{
++    memory_region_transaction_begin();
++    memory_region_set_alias_offset(xip, off & (BL618_FLASH_SIZE - 1));
++    memory_region_transaction_commit();
++}
++
++/*
++ * W25Q512JV behind the command interface. SR1: BUSY (0), WEL (1);
++ * SR2: QE (1); SR3: ADS (0) follows 4-byte address mode. Operations
++ * complete at once, so BUSY never reads set.
++ */
++#define FLASH_SR1_WEL BIT(1)
++#define FLASH_SR3_ADS BIT(0)
++#define FLASH_PAGE    256
++
++/*
++ * JESD216B SFDP: one Basic Flash Parameter table (16 DWORDs) with the
++ * W25Q512JV's datasheet values: 512 Mbit, uniform 4 KiB erase (20h),
++ * 32/64 KiB erase (52h/D8h), 1-1-2/1-2-2/1-1-4/1-4-4 fast reads, 256-byte
++ * pages, legacy BUSY polling, QE in SR2 bit 1 written with 31h, and 4-byte
++ * addressing entered and left with B7h/E9h.
++ */
++static const uint32_t w25q512jv_sfdp[] = {
++    0x50444653, 0xff000106,             /* "SFDP", rev 1.6, 1 header */
++    0xff100600, 0xff000080,             /* BFP 1.6, 16 DWORDs at 0x80 */
++};
++static const uint32_t w25q512jv_bfp[16] = {
++    0xfff920e5, 0x8000001d, 0x6b08eb44, 0xbb423b08,
++    0xffffffee, 0xff00ffff, 0xff00ffff, 0x520f200c,
++    0x0000d810, 0x00000000, 0x00000082, 0x00000000,
++    0x00000000, 0x00000004, 0x00500000, 0x01005000,
++};
++
++static uint8_t flash_sfdp_byte(uint32_t addr)
++{
++    if (addr < sizeof(w25q512jv_sfdp)) {
++        return w25q512jv_sfdp[addr / 4] >> (8 * (addr % 4));
++    }
++    if (addr >= 0x80 && addr < 0x80 + sizeof(w25q512jv_bfp)) {
++        addr -= 0x80;
++        return w25q512jv_bfp[addr / 4] >> (8 * (addr % 4));
++    }
++    return 0xff;
++}
++
++static void flash_commit(BlikachuState *s, uint32_t addr, uint32_t len)
++{
++    uint8_t *data = memory_region_get_ram_ptr(&s->flash);
++
++    memory_region_set_dirty(&s->flash, addr, len);
++    if (s->flash_writable &&
++        blk_pwrite(s->flash_blk, addr, len, data + addr, 0) < 0) {
++        error_report_once("blikachu: writing the flash image failed");
++    }
++}
++
++static void flash_erase(BlikachuState *s, uint32_t addr, uint32_t size)
++{
++    uint8_t *data = memory_region_get_ram_ptr(&s->flash);
++
++    addr &= ~(size - 1) & (BL618_FLASH_SIZE - 1);
++    memset(data + addr, 0xff, size);
++    flash_commit(s, addr, size);
++}
++
++/* NOR program: bits only clear; the address wraps within its page. */
++static void flash_program(BlikachuState *s, uint32_t addr, const uint8_t *buf,
++                          uint32_t len)
++{
++    uint8_t *data = memory_region_get_ram_ptr(&s->flash);
++    uint32_t page = addr & ~(FLASH_PAGE - 1) & (BL618_FLASH_SIZE - 1);
++
++    for (uint32_t i = 0; i < len; i++) {
++        data[page + ((addr + i) & (FLASH_PAGE - 1))] &= buf[i];
++    }
++    flash_commit(s, page, FLASH_PAGE);
++}
++
++static void flash_command(BlikachuState *s, uint8_t cmd, uint32_t addr,
++                          bool has_addr, uint8_t *buf, uint32_t len, bool write)
++{
++    uint8_t *data = memory_region_get_ram_ptr(&s->flash);
++    bool wel = s->flash_sr[0] & FLASH_SR1_WEL;
++
++    switch (cmd) {
++    case 0x9f:                                  /* JEDEC ID */
++        for (uint32_t i = 0; i < len; i++) {
++            buf[i] = i < 3 ? (const uint8_t[]){ 0xef, 0x40, 0x20 }[i] : 0;
++        }
++        return;
++    case 0x05: case 0x35: case 0x15:            /* read SR1/SR2/SR3 */
++        memset(buf, s->flash_sr[cmd == 0x05 ? 0 : cmd == 0x35 ? 1 : 2], len);
++        return;
++    case 0x01: case 0x31: case 0x11:            /* write SR1/SR2/SR3 */
++        if (cmd == 0x01) {
++            if (len > 0) {
++                s->flash_sr[0] = (s->flash_sr[0] & 3) | (buf[0] & ~3);
++            }
++            if (len > 1) {
++                s->flash_sr[1] = buf[1];
++            }
++        } else if (len > 0) {
++            int n = cmd == 0x31 ? 1 : 2;
++            uint8_t keep = n == 2 ? FLASH_SR3_ADS : 0;
++
++            s->flash_sr[n] = (s->flash_sr[n] & keep) | (buf[0] & ~keep);
++        }
++        break;
++    case 0x50:                                  /* volatile SR write enable */
++        return;
++    case 0x06:
++        s->flash_sr[0] |= FLASH_SR1_WEL;
++        return;
++    case 0x04:
++        break;
++    case 0xb7:
++        s->flash_sr[2] |= FLASH_SR3_ADS;
++        return;
++    case 0xe9:
++        s->flash_sr[2] &= ~FLASH_SR3_ADS;
++        return;
++    case 0x66: case 0x99: case 0xff: case 0xab: case 0xb9:
++        if (cmd == 0x99) {
++            s->flash_sr[0] = 0;
++            s->flash_sr[2] &= ~FLASH_SR3_ADS;
++        }
++        return;
++    case 0x5a:                                  /* read SFDP */
++        for (uint32_t i = 0; i < len; i++) {
++            buf[i] = flash_sfdp_byte(addr + i);
++        }
++        return;
++    case 0x03: case 0x0b: case 0x3b: case 0x6b: case 0xbb: case 0xeb:
++    case 0x13: case 0x0c: case 0x3c: case 0x6c: case 0xbc: case 0xec:
++        for (uint32_t i = 0; i < len; i++) {
++            buf[i] = data[(addr + i) & (BL618_FLASH_SIZE - 1)];
++        }
++        return;
++    case 0x02: case 0x12: case 0x32: case 0x34:
++        if (wel && write && has_addr) {
++            flash_program(s, addr, buf, len);
++        }
++        break;
++    case 0x20: case 0x21:
++        if (wel && has_addr) {
++            flash_erase(s, addr, 4 * KiB);
++        }
++        break;
++    case 0x52:
++        if (wel && has_addr) {
++            flash_erase(s, addr, 32 * KiB);
++        }
++        break;
++    case 0xd8: case 0xdc:
++        if (wel && has_addr) {
++            flash_erase(s, addr, 64 * KiB);
++        }
++        break;
++    case 0xc7: case 0x60:
++        if (wel) {
++            flash_erase(s, 0, BL618_FLASH_SIZE);
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "w25q512jv: command 0x%02x\n", cmd);
++        if (!write) {
++            memset(buf, 0xff, len);
++        }
++        return;
++    }
++    /* Program, erase and status writes end the write-enable latch. */
++    s->flash_sr[0] &= ~FLASH_SR1_WEL;
++}
++
++/* Run the command SF_IF_SAHB_0..2 describe, on a TRIG rising edge. */
++static void sf_ctrl_sahb_trigger(BlikachuState *s, BflbRegsState *r)
++{
++    uint32_t ctl = r->regs[SF_IF_SAHB_0 / 4];
++    uint8_t seq[8];
++    unsigned pos = 0;
++    unsigned addr_bytes = (ctl >> 26) & 1 ? ((ctl >> 17) & 7) + 1 : 0;
++    uint32_t len = (ctl >> 24) & 1 ? ((ctl >> 2) & 0x3ff) + 1 : 0;
++    bool write = (ctl >> 23) & 1;
++    uint8_t cmd = 0, *buf = (uint8_t *)&r->regs[SF_BUF / 4];
++    uint32_t addr = 0;
++
++    stl_be_p(seq, r->regs[SF_IF_SAHB_1 / 4]);
++    stl_be_p(seq + 4, r->regs[SF_IF_SAHB_2 / 4]);
++    if ((ctl >> 27) & 1) {
++        cmd = seq[pos++];
++    }
++    for (unsigned i = 0; i < addr_bytes && pos < sizeof(seq); i++) {
++        addr = (addr << 8) | seq[pos++];
++    }
++    len = MIN(len, SF_BUF_SIZE);
++    flash_command(s, cmd, addr, addr_bytes != 0, buf, len, write);
++}
++
++static uint32_t sf_ctrl_read(BflbRegsState *r, hwaddr addr, uint32_t val)
++{
++    return addr == SF_IF_SAHB_0 ? val & ~SF_IF_BUSY : val;
++}
++
++static void sf_ctrl_write(BflbRegsState *r, hwaddr addr, uint32_t old,
++                          uint32_t val)
++{
++    BlikachuState *s = r->hooks->opaque;
++
++    if (addr == SF_IF_SAHB_0 && (val & SF_IF_TRIG) && !(old & SF_IF_TRIG)) {
++        sf_ctrl_sahb_trigger(s, r);
++    } else if (addr == SF_ID0_OFFSET) {
++        sf_ctrl_set_xip(&s->xip0, val);
++    } else if (addr == SF_ID1_OFFSET) {
++        sf_ctrl_set_xip(&s->xip1, val);
++    }
++}
++
++static BflbRegsHooks sf_ctrl_hooks = {
++    .read = sf_ctrl_read,
++    .write = sf_ctrl_write,
++};
++
++/*
++ * GPIO in GLB: per-pin configuration at 0x8c4 + 4 * n (input level in
++ * bit 28) and the input bitmaps at 0xac4/0xac8. A pin's level is what the
++ * board drives, else its own output when enabled, else its pull resistor.
++ */
++#define GLB_GPIO_CFG0     0x8c4
++#define GLB_GPIO_IN0      0xac4
++#define GLB_GPIO_IN1      0xac8
++#define GLB_GPIO_OUT0     0xae4
++#define GLB_GPIO_OUT1     0xae8
++#define GPIO_CFG_PU       BIT(4)
++#define GPIO_CFG_PD       BIT(5)
++#define GPIO_CFG_OE       BIT(6)
++#define GPIO_CFG_INT_MODE(c) (((c) >> 16) & 0xf)
++#define GPIO_CFG_INT_CLR  BIT(20)
++#define GPIO_CFG_INT_STAT BIT(21)
++#define GPIO_CFG_INT_MASK BIT(22)
++#define GPIO_CFG_I        BIT(28)
++
++static int gpio_level(BlikachuState *s, int pin)
++{
++    uint32_t cfg = s->glb->regs[(GLB_GPIO_CFG0 + 4 * pin) / 4];
++    uint32_t out = s->glb->regs[(pin < 32 ? GLB_GPIO_OUT0 : GLB_GPIO_OUT1) / 4];
++
++    if (s->pin_drive[pin] >= 0) {
++        return s->pin_drive[pin];
++    }
++    if (cfg & GPIO_CFG_OE) {
++        return (out >> (pin % 32)) & 1;
++    }
++    return (cfg & GPIO_CFG_PU) ? 1 : 0;
++}
++
++#define GLB_SYS_CFG1             0x094
++#define GLB_STS_BCLK_PROT_DONE   BIT(2)
++#define GLB_SWRST_CFG2           0x548
++#define GLB_SWRST_MASK           0x7    /* power-on, CPU and system reset */
++
++static uint32_t glb_read(BflbRegsState *r, hwaddr addr, uint32_t val)
++{
++    BlikachuState *s = r->hooks->opaque;
++
++    if (addr == GLB_SYS_CFG1) {
++        return val | GLB_STS_BCLK_PROT_DONE;
++    }
++    if (addr >= GLB_GPIO_CFG0 && addr < GLB_GPIO_CFG0 + 4 * BL618_NUM_GPIOS) {
++        int pin = (addr - GLB_GPIO_CFG0) / 4;
++
++        val &= ~(GPIO_CFG_I | GPIO_CFG_INT_STAT);
++        val |= gpio_level(s, pin) ? GPIO_CFG_I : 0;
++        val |= (s->gpio_int_stat >> pin) & 1 ? GPIO_CFG_INT_STAT : 0;
++        return val;
++    }
++    if (addr == GLB_GPIO_IN0 || addr == GLB_GPIO_IN1) {
++        int base = addr == GLB_GPIO_IN0 ? 0 : 32;
++
++        val = 0;
++        for (int pin = base; pin < MIN(base + 32, BL618_NUM_GPIOS); pin++) {
++            val |= gpio_level(s, pin) << (pin - base);
++        }
++    }
++    return val;
++}
++
++/*
++ * Pin interrupts. Mode (config bits 19:16): bit 2 both edges, else bit 1
++ * level, else an edge; bit 0 selects rising/high over falling/low. A pin
++ * latches its status (bit 21) while unmasked (bit 22 clear); INT_CLR
++ * (bit 20) clears it, and a level trigger latches again while it holds.
++ */
++static void gpio_interrupts(BlikachuState *s)
++{
++    uint64_t now = 0;
++
++    for (int pin = 0; pin < BL618_NUM_GPIOS; pin++) {
++        uint32_t cfg = s->glb->regs[(GLB_GPIO_CFG0 + 4 * pin) / 4];
++        unsigned mode = GPIO_CFG_INT_MODE(cfg);
++        bool level = gpio_level(s, pin), prev = (s->gpio_prev >> pin) & 1;
++        bool hit;
++
++        now |= (uint64_t)level << pin;
++        if (cfg & GPIO_CFG_INT_MASK) {
++            continue;
++        }
++        if (mode & 4) {
++            hit = level != prev;
++        } else if (mode & 2) {
++            hit = level == (mode & 1);
++        } else {
++            hit = level != prev && level == (mode & 1);
++        }
++        if (hit) {
++            s->gpio_int_stat |= 1ULL << pin;
++        }
++    }
++    s->gpio_prev = now;
++    qemu_set_irq(s->gpio_irq, s->gpio_int_stat != 0);
++}
++
++/* Tell the board parts on driven pins about level changes. */
++static void gpio_propagate(BlikachuState *s)
++{
++    for (int pin = 0; pin < BL618_NUM_GPIOS; pin++) {
++        uint64_t bit = 1ULL << pin;
++        bool level = gpio_level(s, pin);
++
++        if (s->pin_out[pin] && level != !!(s->pin_levels & bit)) {
++            s->pin_levels ^= bit;
++            qemu_set_irq(s->pin_out[pin], level);
++        }
++    }
++}
++
++/*
++ * GPIO FIFO ("wire out"): each 16-bit word pushed to CFG144 is one slot of
++ * CODE_TOTAL_TIME ticks for the pins in FIFO mode, bit (pin % 16) choosing
++ * code 1 or code 0, each with its high time and inversion. The buzzer pin's
++ * duty per slot (slots of CODE_TOTAL_TIME 40 MHz ticks), averaged over each
++ * 50 us, goes to the "audio" chardev as 20 kHz samples: the pin as the
++ * buzzer sees it. DMA0 delivers the words at the slot rate ("paced-addr",
++ * with "paced-ns" following the configured slot length).
++ */
++#define GLB_GPIO_CFG142     0xafc
++#define GLB_GPIO_CFG144     0xb04
++#define WO_TX_EN            BIT(0)
++#define WO_INVERT_CODE0     BIT(1)
++#define WO_INVERT_CODE1     BIT(2)
++#define WO_TOTAL(c)         (((c) >> 7) & 0x1ff)
++#define WO_CODE0_HIGH(c)    (((c) >> 16) & 0xff)
++#define WO_CODE1_HIGH(c)    (((c) >> 24) & 0xff)
++#define WO_TICK_NS          25      /* 40 MHz crystal */
++#define WO_SAMPLE_NS        50000   /* 20 kHz audio */
++#define BUZZER_PIN          14
++
++static void wo_push(BlikachuState *s, uint16_t word)
++{
++    uint32_t cfg = s->glb->regs[GLB_GPIO_CFG142 / 4];
++    bool code1 = (word >> (BUZZER_PIN % 16)) & 1;
++    uint32_t total = WO_TOTAL(cfg);
++    uint32_t high = MIN(code1 ? WO_CODE1_HIGH(cfg) : WO_CODE0_HIGH(cfg), total);
++
++    if (!(cfg & WO_TX_EN) || !total) {
++        return;
++    }
++    if (cfg & (code1 ? WO_INVERT_CODE1 : WO_INVERT_CODE0)) {
++        high = total - high;
++    }
++    uint32_t per_sample = MAX(1, (WO_SAMPLE_NS + total * WO_TICK_NS / 2) /
++                                 (total * WO_TICK_NS));
++
++    s->wo_sum += high * 255 / total;
++    if (++s->wo_slots < per_sample) {
++        return;
++    }
++    s->wo_buf[s->wo_len++] = s->wo_sum / per_sample;
++    s->wo_sum = s->wo_slots = 0;
++    if (s->wo_len == sizeof(s->wo_buf)) {
++        if (qemu_chr_fe_backend_connected(&s->audio)) {
++            qemu_chr_fe_write(&s->audio, s->wo_buf, s->wo_len);
++        }
++        s->wo_len = 0;
++    }
++}
++
++static void glb_write(BflbRegsState *r, hwaddr addr, uint32_t old, uint32_t val)
++{
++    BlikachuState *s = r->hooks->opaque;
++
++    if (addr == GLB_GPIO_CFG144) {
++        wo_push(s, val);
++        return;
++    }
++    if (addr == GLB_GPIO_CFG142 && WO_TOTAL(val)) {
++        object_property_set_uint(OBJECT(s->dma0), "paced-ns",
++                                 WO_TOTAL(val) * WO_TICK_NS, &error_abort);
++    }
++
++    /* A rising reset request restarts the chip from the BootROM. */
++    if (addr == GLB_SWRST_CFG2 && (val & ~old & GLB_SWRST_MASK)) {
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        return;
++    }
++    if (addr >= GLB_GPIO_CFG0 && addr < GLB_GPIO_CFG0 + 4 * BL618_NUM_GPIOS &&
++        (val & GPIO_CFG_INT_CLR)) {
++        s->gpio_int_stat &= ~(1ULL << ((addr - GLB_GPIO_CFG0) / 4));
++    }
++    gpio_propagate(s);
++    gpio_interrupts(s);
++}
++
++static BflbRegsHooks glb_hooks = {
++    .read = glb_read,
++    .write = glb_write,
++};
++
++/* A board part driving a pin (the panel's TE output). */
++static void blikachu_pin_drive(void *opaque, int pin, int level)
++{
++    BlikachuState *s = opaque;
++
++    s->pin_drive[pin] = level != 0;
++    gpio_interrupts(s);
++}
++
++/* Buttons: active low with pull-ups; a pressed button drives its pin low. */
++static const struct {
++    const char *name;
++    int pin;
++} blikachu_buttons[] = {
++    { "btn-up", 15 }, { "btn-left", 16 }, { "btn-down", 17 },
++    { "btn-right", 18 }, { "btn-start", 29 }, { "btn-b", 30 },
++    { "btn-select", 31 }, { "btn-a", 32 },
++};
++
++/*
++ * Power latch (74LVC1G80, D tied to ~Q): GPIO19 reads it, high while
++ * power is held; a rising edge on GPIO33 toggles it. Released, it cuts
++ * the battery and charger to the buck and the board powers off.
++ */
++#define GPIO_PWR_LATCH 19
++#define GPIO_PWR_CLK   33
++
++static void blikachu_pwr_clk(void *opaque, int n, int level)
++{
++    BlikachuState *s = opaque;
++
++    if (!level) {
++        return;
++    }
++    s->pin_drive[GPIO_PWR_LATCH] = !s->pin_drive[GPIO_PWR_LATCH];
++    if (!s->pin_drive[GPIO_PWR_LATCH]) {
++        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
++    }
++}
++
++/*
++ * MCP73871 charger outputs (open drain, active low): with USB power PG
++ * (GPIO13) and STAT1 (GPIO11, charging) pull low; STAT2 (GPIO12, charge
++ * complete) stays released.
++ */
++#define GPIO_CHG_STAT1 11
++#define GPIO_CHG_PG    13
++
++static bool blikachu_get_usb_power(Object *obj, Error **errp)
++{
++    return BLIKACHU_MACHINE(obj)->pin_drive[GPIO_CHG_PG] == 0;
++}
++
++static void blikachu_set_usb_power(Object *obj, bool on, Error **errp)
++{
++    BlikachuState *s = BLIKACHU_MACHINE(obj);
++
++    s->pin_drive[GPIO_CHG_PG] = on ? 0 : -1;
++    s->pin_drive[GPIO_CHG_STAT1] = on ? 0 : -1;
++    if (s->glb) {
++        gpio_interrupts(s);
++    }
++}
++
++static void blikachu_get_button(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    BlikachuState *s = BLIKACHU_MACHINE(obj);
++    bool pressed = s->pin_drive[(intptr_t)opaque] == 0;
++
++    visit_type_bool(v, name, &pressed, errp);
++}
++
++static void blikachu_set_button(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    BlikachuState *s = BLIKACHU_MACHINE(obj);
++    bool pressed;
++
++    if (visit_type_bool(v, name, &pressed, errp)) {
++        s->pin_drive[(intptr_t)opaque] = pressed ? 0 : -1;
++        if (s->glb) {
++            gpio_interrupts(s);
++        }
++    }
++}
++
++/*
++ * eFuse controller: EF_IF_CTRL_0 at 0x800. A read cycle (TRIG) loads the
++ * fuse array into the data shadow at 0x000-0x1ff; the interface is never
++ * busy and always reports autoload done.
++ */
++#define EF_IF_CTRL_0           0x800
++#define EF_IF_0_AUTOLOAD_DONE  BIT(1)
++#define EF_IF_0_BUSY           BIT(2)
++#define EF_IF_0_RW             BIT(3)
++#define EF_IF_0_TRIG           BIT(4)
++
++static uint32_t ef_ctrl_read(BflbRegsState *r, hwaddr addr, uint32_t val)
++{
++    if (addr == EF_IF_CTRL_0) {
++        val = (val & ~EF_IF_0_BUSY) | EF_IF_0_AUTOLOAD_DONE;
++    }
++    return val;
++}
++
++static void ef_ctrl_write(BflbRegsState *r, hwaddr addr, uint32_t old,
++                          uint32_t val)
++{
++    BlikachuState *s = r->hooks->opaque;
++
++    if (addr == EF_IF_CTRL_0 && (val & EF_IF_0_TRIG) && !(val & EF_IF_0_RW)) {
++        memcpy(r->regs, s->efuse, sizeof(s->efuse));
++    }
++}
++
++/*
++ * RF control block. The LO frequency counter (start 0x0ac bit 4, ready
++ * bit 20, count in 0x0a8 bits 31:16) measures the VCO set by the capacitor
++ * code in 0x0a0 bits 7:0: a higher code means a lower frequency. One
++ * curve spans the calibration windows of every crystal option and the
++ * per-channel targets (42.7k-44.2k counts) inside the accepted code range.
++ */
++#define RF_LO_VCO_CODE   0x0a0
++#define RF_LO_FCAL_COUNT 0x0a8
++
++/*
++ * Measurement engines finish at once: while a start bit is set its ready
++ * bit reads set. Results (power and DC estimates) read as written, zero
++ * from reset: an ideal, balanced signal path.
++ */
++static const struct {
++    hwaddr reg;
++    uint32_t start, ready;
++} rf_engines[] = {
++    { 0x0ac, BIT(4), BIT(20) },     /* LO frequency counter */
++    { 0x618, BIT(29), BIT(28) },    /* TX calibration power estimator */
++};
++
++static uint32_t rf_read(BflbRegsState *r, hwaddr addr, uint32_t val)
++{
++    for (int i = 0; i < ARRAY_SIZE(rf_engines); i++) {
++        if (addr == rf_engines[i].reg && (val & rf_engines[i].start)) {
++            return val | rf_engines[i].ready;
++        }
++    }
++    if (addr == RF_LO_FCAL_COUNT) {
++        uint32_t code = r->regs[RF_LO_VCO_CODE / 4] & 0xff;
++
++        return ((44495 - 9 * code) << 16) | (val & 0xffff);
++    }
++    return val;
++}
++
++static BflbRegsHooks rf_hooks = {
++    .read = rf_read,
++};
++
++/*
++ * PSRAM controller with the built-in Winbond HyperRAM. Configuration
++ * access: REQ (0x000 bit 16) is granted at once (bit 17); a read pulse
++ * (bit 13) completes (bit 15) with the register selected in bits 10:8 in
++ * MANUAL_CONTROL (0x004) bits 31:16; a write pulse (bit 12) completes
++ * (bit 14). Registers: ID0, ID1, CR0..CR4.
++ */
++#define PSRAM_CONFIGURE       0x000
++#define PSRAM_MANUAL_CONTROL  0x004
++#define PSRAM_W_PULSE         BIT(12)
++#define PSRAM_R_PULSE         BIT(13)
++#define PSRAM_W_DONE          BIT(14)
++#define PSRAM_R_DONE          BIT(15)
++#define PSRAM_REQ             BIT(16)
++#define PSRAM_GNT             BIT(17)
++
++static const uint16_t psram_chip_regs[8] = {
++    0x0c86, 0x0000, 0x8f1f, 0x0002, 0x0000, 0x0000, 0x0000, 0x0000,
++};
++
++static uint32_t psram_ctrl_read(BflbRegsState *r, hwaddr addr, uint32_t val)
++{
++    if (addr == PSRAM_CONFIGURE) {
++        val &= ~(PSRAM_GNT | PSRAM_R_DONE | PSRAM_W_DONE);
++        val |= (val & PSRAM_REQ) ? PSRAM_GNT : 0;
++        val |= (val & PSRAM_R_PULSE) ? PSRAM_R_DONE : 0;
++        val |= (val & PSRAM_W_PULSE) ? PSRAM_W_DONE : 0;
++    }
++    return val;
++}
++
++static void psram_ctrl_write(BflbRegsState *r, hwaddr addr, uint32_t old,
++                             uint32_t val)
++{
++    if (addr == PSRAM_CONFIGURE && (val & PSRAM_R_PULSE) && !(old & PSRAM_R_PULSE)) {
++        uint32_t *mc = &r->regs[PSRAM_MANUAL_CONTROL / 4];
++
++        *mc = (*mc & 0xffff) | (psram_chip_regs[(val >> 8) & 7] << 16);
++    }
++}
++
++static BflbRegsHooks psram_ctrl_hooks = {
++    .read = psram_ctrl_read,
++    .write = psram_ctrl_write,
++};
++
++/*
++ * GPADC: configured in AON (0x90c CMD, 0x910 CONFIG1, 0x914 CONFIG2,
++ * 0x918-0x924 scan lists), results through GPIP (0x000 config with the
++ * FIFO count, 0x004 data). While a conversion runs (CMD.CONV_START) the
++ * FIFO always holds data. A result carries the positive and negative
++ * input numbers (bits 25:21, 20:16) and a 16-bit value: the input voltage
++ * over the reference (3.2 V, or 2.0 V with VREF_SEL), signed in
++ * differential mode. Inputs: 7 the battery through its /2 divider (VBAT
++ * on GPIO10), 18 half the 3.3 V supply, the rest 0 V.
++ */
++#define AON_GPADC_CMD        0x90c
++#define AON_GPADC_CONFIG1    0x910
++#define AON_GPADC_CONFIG2    0x914
++#define AON_GPADC_SCN_POS1   0x918
++#define AON_GPADC_SCN_NEG1   0x920
++#define GPADC_CONV_START     BIT(1)
++#define GPADC_NEG_GND        BIT(13)
++#define GPADC_SCAN_EN        BIT(25)
++#define GPADC_DIFF_MODE      BIT(2)
++#define GPADC_VREF_SEL       BIT(3)
++#define GPIP_GPADC_CONFIG    0x000
++#define GPIP_GPADC_DATA      0x004
++#define GPADC_IN_VBAT_DIV2   7
++#define GPADC_IN_HALF_VDD    18
++#define GPADC_IN_GND         23
++
++static int gpadc_input_mv(BlikachuState *s, unsigned in)
++{
++    switch (in) {
++    case GPADC_IN_VBAT_DIV2:
++        return s->battery_mv / 2;
++    case GPADC_IN_HALF_VDD:
++        return 1650;
++    default:
++        return 0;
++    }
++}
++
++static uint32_t gpadc_sample(BlikachuState *s)
++{
++    uint32_t *aon = s->aon->regs;
++    uint32_t cmd = aon[AON_GPADC_CMD / 4];
++    uint32_t cfg1 = aon[AON_GPADC_CONFIG1 / 4];
++    uint32_t cfg2 = aon[AON_GPADC_CONFIG2 / 4];
++    unsigned pos = (cmd >> 8) & 0x1f, neg = (cmd >> 3) & 0x1f;
++    int ref = (cfg2 & GPADC_VREF_SEL) ? 2000 : 3200;
++    int mv, val;
++
++    if (cfg1 & GPADC_SCAN_EN) {
++        unsigned len = MAX(1u, (cfg1 >> 21) & 0xf);
++        unsigned i = s->adc_scan_pos++ % len;
++        hwaddr reg = 4 * (i / 6);
++
++        pos = (aon[(AON_GPADC_SCN_POS1 + reg) / 4] >> (5 * (i % 6))) & 0x1f;
++        neg = (aon[(AON_GPADC_SCN_NEG1 + reg) / 4] >> (5 * (i % 6))) & 0x1f;
++    }
++    mv = gpadc_input_mv(s, pos);
++    if (cfg2 & GPADC_DIFF_MODE) {
++        mv -= gpadc_input_mv(s, neg);
++        val = MAX(-32768, MIN(32767, mv * 32768 / ref));
++    } else {
++        val = MIN(65535, MAX(0, mv) * 65536 / ref);
++    }
++    return (pos << 21) | (neg << 16) | (val & 0xffff);
++}
++
++static uint32_t gpip_read(BflbRegsState *r, hwaddr addr, uint32_t val)
++{
++    BlikachuState *s = r->hooks->opaque;
++    bool running = s->aon->regs[AON_GPADC_CMD / 4] & GPADC_CONV_START;
++
++    if (addr == GPIP_GPADC_CONFIG) {
++        return (val & ~(0x3f << 16)) | (running ? 32 << 16 : 0);
++    }
++    if (addr == GPIP_GPADC_DATA && running) {
++        return gpadc_sample(s);
++    }
++    return val;
++}
++
++static BflbRegsHooks gpip_hooks = {
++    .read = gpip_read,
++};
++
++/*
++ * USB device controller: register file until the controller is modelled.
++ * The core soft reset (0x100 bit 4) completes at once.
++ */
++#define USB_DEV_CTRL      0x100
++#define USB_DEV_SOFT_RST  BIT(4)
++
++static void usb_write(BflbRegsState *r, hwaddr addr, uint32_t old, uint32_t val)
++{
++    if (addr == USB_DEV_CTRL) {
++        r->regs[addr / 4] &= ~USB_DEV_SOFT_RST;
++    }
++}
++
++static BflbRegsHooks usb_hooks = {
++    .write = usb_write,
++};
++
++/*
++ * Security engine, SHA part (the BootROM hashes the image with it). A
++ * trigger (CTRL bit 1) hashes MSG_LEN (bits 31:16) 64-byte blocks from
++ * MSA, starting from the mode's IV unless HASH_SEL (bit 6) continues the
++ * previous state; software pads the last block. The engine finishes at
++ * once. HASH_L_n holds state word n byte-swapped, so the digest reads out
++ * in order as little-endian words. Modes (bits 4:2): 0 SHA-256, 1 SHA-224.
++ */
++#define SE_SHA_CTRL      0x00
++#define SE_SHA_MSA       0x04
++#define SE_SHA_HASH_L0   0x10
++#define SE_SHA_BUSY      BIT(0)
++#define SE_SHA_TRIG      BIT(1)
++#define SE_SHA_MODE(c)   (((c) >> 2) & 7)
++#define SE_SHA_HASH_SEL  BIT(6)
++#define SE_SHA_MSG_LEN(c) ((c) >> 16)
++
++static const uint32_t sha256_k[64] = {
++    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
++    0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
++    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
++    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
++    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
++    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
++    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
++    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
++    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++};
++
++static void sha256_block(uint32_t h[8], const uint8_t *p)
++{
++    uint32_t w[64], v[8];
++
++    for (int i = 0; i < 16; i++) {
++        w[i] = ldl_be_p(p + 4 * i);
++    }
++    for (int i = 16; i < 64; i++) {
++        uint32_t s0 = ror32(w[i - 15], 7) ^ ror32(w[i - 15], 18) ^ (w[i - 15] >> 3);
++        uint32_t s1 = ror32(w[i - 2], 17) ^ ror32(w[i - 2], 19) ^ (w[i - 2] >> 10);
++
++        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++    }
++    memcpy(v, h, sizeof(v));
++    for (int i = 0; i < 64; i++) {
++        uint32_t s1 = ror32(v[4], 6) ^ ror32(v[4], 11) ^ ror32(v[4], 25);
++        uint32_t ch = (v[4] & v[5]) ^ (~v[4] & v[6]);
++        uint32_t t1 = v[7] + s1 + ch + sha256_k[i] + w[i];
++        uint32_t s0 = ror32(v[0], 2) ^ ror32(v[0], 13) ^ ror32(v[0], 22);
++        uint32_t maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
++
++        memmove(v + 1, v, 7 * sizeof(v[0]));
++        v[4] += t1;
++        v[0] = t1 + s0 + maj;
++    }
++    for (int i = 0; i < 8; i++) {
++        h[i] += v[i];
++    }
++}
++
++static void sec_eng_write(BflbRegsState *r, hwaddr addr, uint32_t old,
++                          uint32_t val)
++{
++    static const uint32_t iv256[8] = {
++        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
++        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
++    };
++    static const uint32_t iv224[8] = {
++        0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939,
++        0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4,
++    };
++    BlikachuState *s = r->hooks->opaque;
++    uint32_t mode = SE_SHA_MODE(val);
++    uint32_t msa = r->regs[SE_SHA_MSA / 4];
++    uint8_t block[64];
++
++    if (addr != SE_SHA_CTRL || !(val & SE_SHA_TRIG)) {
++        return;
++    }
++    r->regs[SE_SHA_CTRL / 4] &= ~(SE_SHA_TRIG | SE_SHA_BUSY);
++    if (mode > 1) {
++        qemu_log_mask(LOG_UNIMP, "bl618.sec_eng: SHA mode %u\n", mode);
++        return;
++    }
++    if (!(val & SE_SHA_HASH_SEL)) {
++        memcpy(s->sha_state, mode ? iv224 : iv256, sizeof(s->sha_state));
++    }
++    for (uint32_t i = 0; i < SE_SHA_MSG_LEN(val); i++, msa += 64) {
++        if (dma_memory_read(&address_space_memory, msa, block, sizeof(block),
++                            MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "bl618.sec_eng: SHA read fault at 0x%08x\n", msa);
++            return;
++        }
++        sha256_block(s->sha_state, block);
++    }
++    for (int i = 0; i < 8; i++) {
++        r->regs[SE_SHA_HASH_L0 / 4 + i] = bswap32(s->sha_state[i]);
++    }
++}
++
++static BflbRegsHooks sec_eng_hooks = {
++    .write = sec_eng_write,
++};
++
++static BflbRegsHooks ef_ctrl_hooks = {
++    .read = ef_ctrl_read,
++    .write = ef_ctrl_write,
++};
++
++/*
++ * Fuses: a 512-byte dump (efuse=FILE, guest byte order) when given,
++ * otherwise blank but for what this BL618M05Q2I needs:
++ *   0x14/0x18  a locally administered Wi-Fi MAC address,
++ *              02:42:4c:4b:00:01, with its parity (48 minus the set bits)
++ *              in 0x18 bits 21:16
++ *   0x18       device info: 4 MiB built-in PSRAM (bits 25:24 = 1), no
++ *              built-in flash
++ *   0xe8       PSRAM DQS trim 0x077 (middle delay), enabled (bit 12),
++ *              parity (bit 11) 0
++ *   0xec       RC32K trim 0x200 (bits 17:8, mid-scale), parity (bit 18) 1,
++ *              enabled (bit 19)
++ *   0xf0       GPADC gain trim 0 (bits 25:14, coefficient 1.0), parity
++ *              (bit 26) 0, enabled (bit 27)
++ *   0x5c       boot configuration: BootROM log off (bit 1 set, bit 6 clear)
++ */
++static void blikachu_load_efuse(BlikachuState *s)
++{
++    g_autofree char *data = NULL;
++    gsize len;
++
++    memset(s->efuse, 0, sizeof(s->efuse));
++    if (!s->efuse_file) {
++        s->efuse[0x14 / 4] = 0x4c4b0001;
++        s->efuse[0x18 / 4] = 0x00250242 | (1 << 24);
++        s->efuse[0xe8 / 4] = BIT(12) | 0x077;
++        s->efuse[0xec / 4] = BIT(19) | BIT(18) | (0x200 << 8);
++        s->efuse[0xf0 / 4] = BIT(27);
++        s->efuse[0x5c / 4] = BIT(1);
++        return;
++    }
++    if (!g_file_get_contents(s->efuse_file, &data, &len, NULL) ||
++        len != sizeof(s->efuse)) {
++        error_report("blikachu: %s: need a 512-byte eFuse dump", s->efuse_file);
++        exit(1);
++    }
++    for (int i = 0; i < ARRAY_SIZE(s->efuse); i++) {
++        s->efuse[i] = ldl_le_p(data + 4 * i);
++    }
++}
++
++static void blikachu_load_flash(BlikachuState *s)
++{
++    DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
++    uint8_t *data = memory_region_get_ram_ptr(&s->flash);
++    BlockBackend *blk;
++    int64_t len;
++
++    memset(data, 0xff, BL618_FLASH_SIZE);
++    if (!dinfo) {
++        warn_report("blikachu: no flash image (-drive if=mtd,format=raw,file=...)");
++        return;
++    }
++    blk = blk_by_legacy_dinfo(dinfo);
++    /* The flash controller owns the chip. */
++    if (blk_attach_dev(blk, DEVICE(s->sf_ctrl)) < 0) {
++        error_report("blikachu: the flash drive is already in use");
++        exit(1);
++    }
++    len = blk_getlength(blk);
++    if (len < 0 || len > BL618_FLASH_SIZE) {
++        error_report("blikachu: flash image must be at most 64 MiB");
++        exit(1);
++    }
++    if (blk_pread(blk, 0, len, data, 0) < 0) {
++        error_report("blikachu: cannot read the flash image");
++        exit(1);
++    }
++    /*
++     * A writable image keeps program and erase operations; a read-only one
++     * keeps them in memory until QEMU exits.
++     */
++    s->flash_blk = blk;
++    s->flash_writable = blk_supports_write_perm(blk) && len == BL618_FLASH_SIZE &&
++                        blk_set_perm(blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
++                                     BLK_PERM_ALL, NULL) == 0;
++    if (blk_supports_write_perm(blk) && !s->flash_writable) {
++        warn_report("blikachu: flash writes stay in memory "
++                    "(the image must be exactly 64 MiB to keep them)");
++    }
++}
++
++static void blikachu_init(MachineState *machine)
++{
++    BlikachuState *s = BLIKACHU_MACHINE(machine);
++    MemoryRegion *sys = get_system_memory();
++    RISCVCPU *cpu;
++    DeviceState *dev;
++
++    object_initialize_child(OBJECT(machine), "cpus", &s->cpus,
++                            TYPE_RISCV_HART_ARRAY);
++    object_property_set_str(OBJECT(&s->cpus), "cpu-type", machine->cpu_type,
++                            &error_abort);
++    object_property_set_int(OBJECT(&s->cpus), "num-harts", 1, &error_abort);
++    object_property_set_int(OBJECT(&s->cpus), "resetvec", BL618_BOOTROM,
++                            &error_abort);
++    sysbus_realize(SYS_BUS_DEVICE(&s->cpus), &error_fatal);
++    cpu = &s->cpus.harts[0];
++
++    /* On-chip SRAM and its non-cacheable alias */
++    memory_region_init_ram(&s->sram, NULL, "bl618.sram", BL618_SRAM_SIZE,
++                           &error_fatal);
++    memory_region_add_subregion(sys, BL618_OCRAM, &s->sram);
++    memory_region_init_alias(&s->sram_nc, NULL, "bl618.sram-nc", &s->sram, 0,
++                             BL618_SRAM_SIZE);
++    memory_region_add_subregion(sys, BL618_OCRAM_NC, &s->sram_nc);
++    memory_region_init_alias(&s->sram_lo, NULL, "bl618.sram-lo", &s->sram, 0,
++                             BL618_SRAM_SIZE);
++    memory_region_add_subregion(sys, BL618_OCRAM_LO, &s->sram_lo);
++    memory_region_init_alias(&s->sram_lo_nc, NULL, "bl618.sram-lo-nc", &s->sram,
++                             0, BL618_SRAM_SIZE);
++    memory_region_add_subregion(sys, BL618_OCRAM_LO_NC, &s->sram_lo_nc);
++    memory_region_init_ram(&s->retram, NULL, "bl618.retram", 4 * KiB,
++                           &error_fatal);
++    memory_region_add_subregion_overlap(sys, BL618_RETRAM, &s->retram, 1);
++
++    /* The core's ID word, which the BootROM checks for an E907. */
++    {
++        uint32_t e907_id = cpu_to_le32(0xe9070000);
++
++        memory_region_init_rom(&s->cpuid, NULL, "bl618.cpuid", 4 * KiB,
++                               &error_fatal);
++        memory_region_add_subregion(sys, 0xf0000000, &s->cpuid);
++        rom_add_blob_fixed_as("bl618.cpuid", &e907_id, sizeof(e907_id),
++                              0xf0000000, &address_space_memory);
++    }
++
++    /* Mask ROM: the real BootROM, from a 128 KiB dump. */
++    memory_region_init_rom(&s->bootrom, NULL, "bl618.bootrom", 128 * KiB,
++                           &error_fatal);
++    memory_region_add_subregion(sys, BL618_BOOTROM, &s->bootrom);
++    {
++        g_autofree char *rom_data = NULL;
++        gsize rom_len;
++
++        if (!s->bootrom_file) {
++            error_report("blikachu: needs -M blikachu,bootrom=FILE, the 128 KiB "
++                         "BL618 BootROM (qemu/bootrom.bin)");
++            exit(1);
++        }
++        if (!g_file_get_contents(s->bootrom_file, &rom_data, &rom_len, NULL) ||
++            rom_len != 128 * KiB) {
++            error_report("blikachu: %s: need a 128 KiB BootROM dump",
++                         s->bootrom_file);
++            exit(1);
++        }
++        rom_add_blob_fixed_as("bl618.bootrom", rom_data, rom_len,
++                              BL618_BOOTROM, &address_space_memory);
++    }
++
++    /* Serial flash and its execute-in-place windows */
++    memory_region_init_ram(&s->flash, NULL, "w25q512jv", BL618_FLASH_SIZE,
++                           &error_fatal);
++    memory_region_init_alias(&s->xip0, NULL, "bl618.xip0", &s->flash, 0,
++                             BL618_FLASH_SIZE);
++    memory_region_add_subregion(sys, BL618_XIP0, &s->xip0);
++    memory_region_init_alias(&s->xip1, NULL, "bl618.xip1", &s->flash, 0,
++                             BL618_FLASH_SIZE);
++    memory_region_add_subregion(sys, BL618_XIP1, &s->xip1);
++    /* The same windows before the bus remap, as the BootROM uses them. */
++    memory_region_init_alias(&s->xip0_lo, NULL, "bl618.xip0-lo", &s->xip0, 0,
++                             BL618_FLASH_SIZE);
++    memory_region_add_subregion(sys, BL618_XIP0 - 0x20000000, &s->xip0_lo);
++    memory_region_init_alias(&s->xip1_lo, NULL, "bl618.xip1-lo", &s->xip1, 0,
++                             BL618_FLASH_SIZE);
++    memory_region_add_subregion(sys, BL618_XIP1 - 0x20000000, &s->xip1_lo);
++
++    /* Embedded PSRAM */
++    memory_region_init_ram(&s->psram, NULL, "bl618.psram", BL618_PSRAM_SIZE,
++                           &error_fatal);
++    memory_region_add_subregion(sys, BL618_PSRAM, &s->psram);
++    memory_region_init_alias(&s->psram_lo, NULL, "bl618.psram-lo", &s->psram, 0,
++                             BL618_PSRAM_SIZE);
++    memory_region_add_subregion(sys, BL618_PSRAM - 0x20000000, &s->psram_lo);
++
++    /* Core-local: ECLIC, CLINT timer and software interrupt, SYSMAP */
++    s->eclic = riscv_eclic_create(BL618_ECLIC, cpu, BL618_NUM_IRQS);
++    dev = riscv_aclint_swi_create(BL618_CLINT, 0, 1, false);
++    qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(s->eclic, IRQ_MSIP));
++    dev = riscv_aclint_mtimer_create(BL618_CLINT + 0x4000, 0x8000, 0, 1,
++                                     0, 0x7ff8, BL618_MTIME_HZ, true);
++    qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(s->eclic, IRQ_MTIP));
++    memory_region_init_ram(&s->sysmap, NULL, "bl618.sysmap", 4 * KiB,
++                           &error_fatal);
++    memory_region_add_subregion(sys, BL618_SYSMAP, &s->sysmap);
++
++    /* Peripherals without a model read back what was written. */
++    bflb_regs_create("bl618.periph", BL618_PERIPH, 1 * MiB, -1, NULL);
++    /* Wi-Fi: the MAC model over the block's register file (PHY, RF). */
++    bflb_regs_create("bl618.wifi", BL618_WIFI, 16 * MiB, 0, NULL);
++    dev = qdev_new("bflb.wifi");
++    qemu_configure_nic_device(dev, true, NULL);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    memory_region_add_subregion_overlap(sys, BL618_WIFI_MAC,
++        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0), 1);
++    memory_region_add_subregion_overlap(sys, BL618_WIFI_INTC,
++        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 1), 1);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
++                       qdev_get_gpio_in(s->eclic, IRQ_WIFI));
++    bflb_regs_create("bl618.rf", BL618_RF, 4 * KiB, 0, &rf_hooks);
++    bflb_regs_create("bl618.usb", BL618_USB, 4 * KiB, 0, &usb_hooks);
++    /* HBN is always on: its registers survive chip resets. */
++    s->aon = bflb_regs_create("bl618.hbn", BL618_HBN, 4 * KiB, 0, NULL);
++    s->aon->retain = true;
++    gpip_hooks.opaque = s;
++    bflb_regs_create("bl618.gpip", BL618_GPIP, 1 * KiB, 0, &gpip_hooks);
++    glb_hooks.opaque = s;
++    s->glb = bflb_regs_create("bl618.glb", BL618_GLB, 4 * KiB, 0, &glb_hooks);
++    s->gpio_irq = qdev_get_gpio_in(s->eclic, IRQ_GPIO);
++    s->pin_out[GPIO_PWR_CLK] = qemu_allocate_irq(blikachu_pwr_clk, s, 0);
++    sf_ctrl_hooks.opaque = s;
++    s->sf_ctrl = bflb_regs_create("bl618.sf_ctrl", BL618_SF_CTRL, 4 * KiB, 0,
++                                  &sf_ctrl_hooks);
++    blikachu_load_flash(s);
++    blikachu_load_efuse(s);
++    bflb_regs_create("bl618.psram_ctrl", BL618_PSRAM_CTRL, 4 * KiB, 0,
++                     &psram_ctrl_hooks);
++    ef_ctrl_hooks.opaque = s;
++    sec_eng_hooks.opaque = s;
++    bflb_regs_create("bl618.sec_eng", BL618_SEC_ENG, 4 * KiB, 0, &sec_eng_hooks);
++    s->ef_ctrl = bflb_regs_create("bl618.ef_ctrl", BL618_EF_CTRL, 4 * KiB, 0,
++                                  &ef_ctrl_hooks);
++
++    /*
++     * PWM0: backlight on channel 0. The buzzer is played through the GPIO
++     * FIFO (wo_push), to the chardev "audio" when there is one.
++     */
++    if (qemu_chr_find("audio")) {
++        qemu_chr_fe_init(&s->audio, qemu_chr_find("audio"), &error_fatal);
++    }
++    dev = qdev_new("bflb.pwm");
++    object_property_add_child(OBJECT(machine), "pwm0", OBJECT(dev));
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    memory_region_add_subregion_overlap(sys, BL618_PWM0,
++        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0), 1);
++
++    /* DMA0 */
++    dev = qdev_new("bflb.dma");
++    s->dma0 = dev;
++    qdev_prop_set_uint32(dev, "paced-addr", BL618_GLB + GLB_GPIO_CFG144);
++    /*
++     * The GPIO FIFO holds 128 slots (0.8 ms at 160 kHz), all the time real
++     * interrupt latency needs. The emulated CPU often needs more to queue the
++     * next block, which would slow the stream below real time: allow a
++     * block's worth. The bits on the pin are the same.
++     */
++    qdev_prop_set_uint32(dev, "paced-fifo", 2048);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    memory_region_add_subregion_overlap(sys, BL618_DMA0,
++        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0), 1);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
++                       qdev_get_gpio_in(s->eclic, IRQ_DMA0));
++
++    /* SPI0 and the ST7789V panel: D/C and reset on GPIO, TE back in. */
++    {
++        DeviceState *spi = qdev_new("bflb.spi");
++        DeviceState *lcd;
++        qemu_irq *te;
++
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(spi), &error_fatal);
++        memory_region_add_subregion_overlap(sys, BL618_SPI0,
++            sysbus_mmio_get_region(SYS_BUS_DEVICE(spi), 0), 1);
++        sysbus_connect_irq(SYS_BUS_DEVICE(spi), 0,
++                           qdev_get_gpio_in(s->eclic, IRQ_SPI0));
++        lcd = ssi_create_peripheral((SSIBus *)qdev_get_child_bus(spi, "spi"),
++                                    "st7789v");
++        qdev_connect_gpio_out_named(spi, "cs", 0,
++                                    qdev_get_gpio_in_named(lcd, SSI_GPIO_CS, 0));
++        s->pin_out[GPIO_LCD_DC] = qdev_get_gpio_in_named(lcd, "dc", 0);
++        s->pin_out[GPIO_LCD_RESET] = qdev_get_gpio_in_named(lcd, "reset", 0);
++        te = qemu_allocate_irqs(blikachu_pin_drive, s, BL618_NUM_GPIOS);
++        qdev_connect_gpio_out_named(lcd, "te", 0, te[GPIO_LCD_TE]);
++        s->pin_drive[GPIO_LCD_TE] = 0;
++    }
++
++    dev = qdev_new("bflb.uart");
++    qdev_prop_set_chr(dev, "chardev", serial_hd(0));
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    memory_region_add_subregion_overlap(sys, BL618_UART0,
++        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0), 1);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
++                       qdev_get_gpio_in(s->eclic, IRQ_UART0));
++
++    dev = qdev_new("bflb.uart");
++    qdev_prop_set_chr(dev, "chardev", serial_hd(1));
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    memory_region_add_subregion_overlap(sys, BL618_UART1,
++        sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0), 1);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
++                       qdev_get_gpio_in(s->eclic, IRQ_UART1));
++}
++
++static void blikachu_reset(MachineState *machine, ResetType type)
++{
++    BlikachuState *s = BLIKACHU_MACHINE(machine);
++
++    qemu_devices_reset(type);
++    s->gpio_int_stat = 0;
++    /* The flash controller's XIP offsets reset to zero. */
++    sf_ctrl_set_xip(&s->xip0, 0);
++    sf_ctrl_set_xip(&s->xip1, 0);
++    /* The eFuse controller loads the fuses into its shadow registers at
++     * power-on; the BootROM reads them without a read cycle. */
++    memcpy(s->ef_ctrl->regs, s->efuse, sizeof(s->efuse));
++}
++
++/* Every pin's level, bit n for GPIOn (read-only, for front ends). */
++static void blikachu_get_gpio_levels(Object *obj, Visitor *v, const char *name,
++                                     void *opaque, Error **errp)
++{
++    BlikachuState *s = BLIKACHU_MACHINE(obj);
++    uint64_t levels = 0;
++
++    for (int pin = 0; pin < BL618_NUM_GPIOS; pin++) {
++        levels |= (uint64_t)gpio_level(s, pin) << pin;
++    }
++    visit_type_uint64(v, name, &levels, errp);
++}
++
++static void blikachu_instance_init(Object *obj)
++{
++    BlikachuState *s = BLIKACHU_MACHINE(obj);
++
++    memset(s->pin_drive, -1, sizeof(s->pin_drive));
++    s->pin_drive[GPIO_PWR_LATCH] = 1;
++    for (int i = 0; i < ARRAY_SIZE(blikachu_buttons); i++) {
++        object_property_add(obj, blikachu_buttons[i].name, "bool",
++                            blikachu_get_button, blikachu_set_button, NULL,
++                            (void *)(intptr_t)blikachu_buttons[i].pin);
++    }
++    object_property_add(obj, "gpio-levels", "uint64", blikachu_get_gpio_levels,
++                        NULL, NULL, NULL);
++    s->battery_mv = 3900;
++    object_property_add_uint32_ptr(obj, "battery-mv", &s->battery_mv,
++                                   OBJ_PROP_FLAG_READWRITE);
++    object_property_add_bool(obj, "usb-power", blikachu_get_usb_power,
++                             blikachu_set_usb_power);
++}
++
++static char *blikachu_get_bootrom(Object *obj, Error **errp)
++{
++    return g_strdup(BLIKACHU_MACHINE(obj)->bootrom_file);
++}
++
++static void blikachu_set_bootrom(Object *obj, const char *value, Error **errp)
++{
++    BlikachuState *s = BLIKACHU_MACHINE(obj);
++
++    g_free(s->bootrom_file);
++    s->bootrom_file = g_strdup(value);
++}
++
++static char *blikachu_get_efuse(Object *obj, Error **errp)
++{
++    return g_strdup(BLIKACHU_MACHINE(obj)->efuse_file);
++}
++
++static void blikachu_set_efuse(Object *obj, const char *value, Error **errp)
++{
++    BlikachuState *s = BLIKACHU_MACHINE(obj);
++
++    g_free(s->efuse_file);
++    s->efuse_file = g_strdup(value);
++}
++
++static void blikachu_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++
++    object_class_property_add_str(oc, "efuse", blikachu_get_efuse,
++                                  blikachu_set_efuse);
++    object_class_property_set_description(oc, "efuse",
++        "512-byte eFuse dump (default: blank with a local Wi-Fi MAC)");
++    object_class_property_add_str(oc, "bootrom", blikachu_get_bootrom,
++                                  blikachu_set_bootrom);
++    object_class_property_set_description(oc, "bootrom",
++        "128 KiB BootROM dump (bl618_m61_2350.bin from openbouffalo.org), "
++        "required");
++
++    mc->desc = "BLikachu Pocket (Bouffalo Lab BL618)";
++    mc->init = blikachu_init;
++    mc->reset = blikachu_reset;
++    mc->max_cpus = 1;
++    mc->default_cpu_type = TYPE_RISCV_CPU_THEAD_E907;
++}
++
++static const TypeInfo blikachu_info = {
++    .name = TYPE_BLIKACHU_MACHINE,
++    .parent = TYPE_MACHINE,
++    .instance_size = sizeof(BlikachuState),
++    .instance_init = blikachu_instance_init,
++    .class_init = blikachu_class_init,
++};
++
++static void blikachu_register_types(void)
++{
++    type_register_static(&blikachu_info);
++}
++
++type_init(blikachu_register_types)
+diff --git a/hw/riscv/meson.build b/hw/riscv/meson.build
+index 533472e..19a700c 100644
+--- a/hw/riscv/meson.build
++++ b/hw/riscv/meson.build
+@@ -6,6 +6,7 @@ riscv_ss.add(when: 'CONFIG_OPENTITAN', if_true: files('opentitan.c'))
+ riscv_ss.add(when: 'CONFIG_RISCV_VIRT', if_true: files('virt.c'))
+ riscv_ss.add(when: 'CONFIG_SHAKTI_C', if_true: files('shakti_c.c'))
+ riscv_ss.add(when: 'CONFIG_SIFIVE_E', if_true: files('sifive_e.c'))
++riscv_ss.add(when: 'CONFIG_BLIKACHU', if_true: files('blikachu.c'))
+ riscv_ss.add(when: 'CONFIG_SIFIVE_U', if_true: files('sifive_u.c'))
+ riscv_ss.add(when: 'CONFIG_SPIKE', if_true: files('spike.c'))
+ riscv_ss.add(when: 'CONFIG_MICROCHIP_PFSOC', if_true: files('microchip_pfsoc.c'))

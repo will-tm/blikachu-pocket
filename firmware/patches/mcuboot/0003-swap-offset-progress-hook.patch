@@ -1,0 +1,32 @@
+--- a/boot/bootutil/src/swap_offset.c
++++ b/boot/bootutil/src/swap_offset.c
+@@ -48,6 +48,13 @@
+ #define BOOT_STATUS_ASSERT(x) ASSERT(x)
+ #endif
+ 
++#ifdef BLIKACHU_RECOVERY
++void blikachu_swap_progress(uint32_t done, uint32_t total);
++#define SWAP_PROGRESS(done, total) blikachu_swap_progress(done, total)
++#else
++#define SWAP_PROGRESS(done, total)
++#endif
++
+ #if defined(MCUBOOT_ENC_IMAGES)
+ #define BOOT_COPY_REGION(state, fap_pri, fap_sec, pri_off, sec_off, sz, sector_off) \
+         boot_copy_region(state, fap_pri, fap_sec, pri_off, sec_off, sz, sector_off)
+@@ -681,6 +688,7 @@
+                                          sector_sz,
+                                          (mirror_idx > used_sectors_pri ? true : false),
+                                          (mirror_idx > used_sectors_sec ? true : false));
++                SWAP_PROGRESS(idx + 1, last_idx + 1);
+             }
+ 
+             idx++;
+@@ -701,6 +709,7 @@
+                 boot_swap_sectors(idx, sector_sz, state, bs, fap_pri, fap_sec,
+                                   (idx > used_sectors_pri ? true : false),
+                                   (idx > used_sectors_sec ? true : false));
++                SWAP_PROGRESS(idx + 1, last_idx + 1);
+             }
+ 
+             idx++;

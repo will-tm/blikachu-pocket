@@ -1,0 +1,52 @@
+#include "../bootloader/partitions.dtsi"
+
+/* MCUboot owns the PSRAM while it is active. Its virtual UF2 disk needs
+ * the original metadata reservation independently of the app's layout. */
+/delete-node/ &core_ram;
+/ {
+	core_ram: memory@a8080000 {
+		compatible = "zephyr,memory-region";
+		reg = <0xa8080000 DT_SIZE_K(3584)>;
+		zephyr,memory-region = "CORE_RAM";
+		zephyr,memory-region-flags = "rw";
+	};
+};
+
+&psram {
+	reg = <0xa8000000 DT_SIZE_K(512)>;
+	ranges = <0x0 0xa8000000 DT_SIZE_K(512)>;
+};
+
+/ {
+	chosen {
+		zephyr,code-partition = &boot_partition;
+	};
+	aliases {
+		mcuboot-button0 = &key_select;
+	};
+};
+
+&pinctrl {
+	sf2_default: sf2_default {
+		group1 {
+			pinmux = <GPIO4_SF2_CS>,
+				 <GPIO5_SF2_D1>,
+				 <GPIO6_SF2_D2>,
+				 <GPIO7_SF2_D0>,
+				 <GPIO8_SF2_CLK>,
+				 <GPIO9_SF2_D3>;
+			bias-pull-up;
+			input-schmitt-enable;
+			drive-strength = <2>;
+		};
+	};
+};
+
+/* Use RC32M as the AUPLL reference. */
+&clk_aupll {
+	clocks = <&clk_rc32m>;
+};
+
+&sec_eng_sha {
+	status = "okay";
+};

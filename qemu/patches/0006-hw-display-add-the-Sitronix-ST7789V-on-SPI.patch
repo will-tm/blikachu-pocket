@@ -1,0 +1,443 @@
+From db7129e82fd23e76b83e3d49a28fcaab935e9854 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:37:47 -0500
+Subject: [PATCH 06/11] hw/display: add the Sitronix ST7789V on SPI
+
+A 4-wire SPI TFT controller: D/C and reset GPIO inputs, CASET/RASET/
+RAMWR/RAMWRC into its 240x320 RAM through MADCTL, sleep, display on/off,
+inversion, and a 60 Hz tearing-effect output while TEON. The panel is
+IPS, so data shows as-is with inversion on. The visible area is a
+graphic console.
+---
+ hw/display/Kconfig     |   3 +
+ hw/display/meson.build |   1 +
+ hw/display/st7789v.c   | 400 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 404 insertions(+)
+ create mode 100644 hw/display/st7789v.c
+
+diff --git a/hw/display/Kconfig b/hw/display/Kconfig
+index 1e95ab2..3f3711d 100644
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -149,3 +149,6 @@ config MAC_PVG_PCI
+     bool
+     depends on MAC_PVG && PCI
+     default y if PCI_DEVICES
++
++config ST7789V
++    bool
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index e730c28..9785cb9 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -142,3 +142,4 @@ endif
+ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
+ 
+ modules += { 'hw-display': hw_display_modules }
++system_ss.add(when: 'CONFIG_ST7789V', if_true: files('st7789v.c'))
+diff --git a/hw/display/st7789v.c b/hw/display/st7789v.c
+new file mode 100644
+index 0000000..6420b99
+--- /dev/null
++++ b/hw/display/st7789v.c
+@@ -0,0 +1,400 @@
++/*
++ * Sitronix ST7789V TFT controller on a 4-wire SPI bus.
++ *
++ * The D/C line (GPIO input "dc") selects command or data per byte; the
++ * reset input ("reset", active low) restarts the controller. Pixel data is
++ * RGB565, high byte first, written through CASET/RASET/RAMWR. The panel is
++ * IPS: it shows the controller's data as-is with inversion on (INVON), as
++ * the firmware drives it, and inverted with INVOFF.
++ *
++ * TE ("te" GPIO output) pulses at the start of each 60 Hz frame while the
++ * tearing-effect line is enabled (TEON).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "hw/ssi/ssi.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "ui/console.h"
++
++#define TYPE_ST7789V "st7789v"
++OBJECT_DECLARE_SIMPLE_TYPE(St7789vState, ST7789V)
++
++#define ST_W 240
++#define ST_H 320           /* controller RAM */
++#define ST_FRAME_NS (NANOSECONDS_PER_SECOND / 60)
++#define ST_TE_PULSE_NS 100000
++
++enum {
++    CMD_SWRESET = 0x01, CMD_SLPIN = 0x10, CMD_SLPOUT = 0x11,
++    CMD_INVOFF = 0x20, CMD_INVON = 0x21, CMD_DISPOFF = 0x28, CMD_DISPON = 0x29,
++    CMD_CASET = 0x2a, CMD_RASET = 0x2b, CMD_RAMWR = 0x2c, CMD_TEOFF = 0x34,
++    CMD_TEON = 0x35, CMD_MADCTL = 0x36, CMD_RAMWRC = 0x3c, CMD_RAMCTRL = 0xb0,
++};
++
++#define MADCTL_MY 0x80
++#define MADCTL_MX 0x40
++#define MADCTL_MV 0x20
++
++struct St7789vState {
++    SSIPeripheral parent_obj;
++
++    QemuConsole *con;
++    QEMUTimer *te_timer;
++    qemu_irq te;
++    uint32_t width;
++    uint32_t height;
++
++    bool dc;
++    bool in_reset;
++    uint8_t cmd;
++    uint32_t nparam;
++    uint8_t param[4];
++    uint16_t xs, xe, ys, ye;
++    uint16_t x, y;
++    uint8_t pix_hi;
++    bool pix_half;
++    uint8_t madctl;
++    bool little_endian; /* RAMCTRL ENDIAN: RGB565 LSB first */
++    bool inverted;     /* INVON */
++    bool display_on;
++    bool sleeping;
++    bool te_on;
++    bool te_high;
++    bool dirty;
++    uint16_t ram[ST_W * ST_H];
++};
++
++static void st7789v_reset_state(St7789vState *s)
++{
++    s->cmd = 0;
++    s->nparam = 0;
++    s->xs = s->ys = 0;
++    s->xe = ST_W - 1;
++    s->ye = ST_H - 1;
++    s->x = s->y = 0;
++    s->pix_half = false;
++    s->madctl = 0;
++    s->little_endian = false;
++    s->inverted = false;
++    s->display_on = false;
++    s->sleeping = true;
++    s->te_on = false;
++    s->dirty = true;
++}
++
++/* Store a pixel at the address counter, mapped through MADCTL. */
++static void st7789v_put_pixel(St7789vState *s, uint16_t px)
++{
++    unsigned col = s->x, row = s->y;
++
++    if (s->madctl & MADCTL_MV) {
++        unsigned t = col;
++
++        col = row;
++        row = t;
++    }
++    if (s->madctl & MADCTL_MX) {
++        col = ST_W - 1 - col;
++    }
++    if (s->madctl & MADCTL_MY) {
++        row = ST_H - 1 - row;
++    }
++    if (col < ST_W && row < ST_H) {
++        s->ram[row * ST_W + col] = px;
++        s->dirty = true;
++    }
++    if (s->x < s->xe) {
++        s->x++;
++    } else {
++        s->x = s->xs;
++        s->y = s->y < s->ye ? s->y + 1 : s->ys;
++    }
++}
++
++static void st7789v_command(St7789vState *s, uint8_t cmd)
++{
++    s->cmd = cmd;
++    s->nparam = 0;
++    switch (cmd) {
++    case CMD_SWRESET:
++        st7789v_reset_state(s);
++        break;
++    case CMD_SLPIN:
++        s->sleeping = true;
++        s->dirty = true;
++        break;
++    case CMD_SLPOUT:
++        s->sleeping = false;
++        s->dirty = true;
++        break;
++    case CMD_INVOFF:
++    case CMD_INVON:
++        s->inverted = cmd == CMD_INVON;
++        s->dirty = true;
++        break;
++    case CMD_DISPOFF:
++    case CMD_DISPON:
++        s->display_on = cmd == CMD_DISPON;
++        s->dirty = true;
++        break;
++    case CMD_TEOFF:
++        s->te_on = false;
++        break;
++    case CMD_TEON:
++        s->te_on = true;
++        break;
++    case CMD_RAMWR:
++        s->x = s->xs;
++        s->y = s->ys;
++        s->pix_half = false;
++        break;
++    case CMD_RAMWRC:
++        s->pix_half = false;
++        break;
++    default:
++        break;
++    }
++}
++
++static void st7789v_data(St7789vState *s, uint8_t val)
++{
++    uint32_t n = s->nparam++;
++
++    switch (s->cmd) {
++    case CMD_CASET:
++    case CMD_RASET:
++        if (n < 4) {
++            s->param[n] = val;
++        }
++        if (n == 3) {
++            uint16_t start = (s->param[0] << 8) | s->param[1];
++            uint16_t end = (s->param[2] << 8) | s->param[3];
++
++            if (s->cmd == CMD_CASET) {
++                s->xs = start;
++                s->xe = end;
++            } else {
++                s->ys = start;
++                s->ye = end;
++            }
++        }
++        break;
++    case CMD_MADCTL:
++        if (n == 0) {
++            s->madctl = val;
++        }
++        break;
++    case CMD_RAMCTRL:
++        if (n == 1) {
++            s->little_endian = val & 0x08;
++        }
++        break;
++    case CMD_RAMWR:
++    case CMD_RAMWRC:
++        if (!s->pix_half) {
++            s->pix_hi = val;
++            s->pix_half = true;
++        } else {
++            st7789v_put_pixel(s, s->little_endian ? (val << 8) | s->pix_hi
++                                                  : (s->pix_hi << 8) | val);
++            s->pix_half = false;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static uint32_t st7789v_transfer(SSIPeripheral *dev, uint32_t val)
++{
++    St7789vState *s = ST7789V(dev);
++
++    if (!s->in_reset) {
++        if (s->dc) {
++            st7789v_data(s, val);
++        } else {
++            st7789v_command(s, val);
++        }
++    }
++    return 0;
++}
++
++static void st7789v_set_dc(void *opaque, int n, int level)
++{
++    St7789vState *s = opaque;
++
++    s->dc = level;
++}
++
++static void st7789v_set_reset(void *opaque, int n, int level)
++{
++    St7789vState *s = opaque;
++    bool in_reset = !level;
++
++    if (in_reset && !s->in_reset) {
++        st7789v_reset_state(s);
++    }
++    s->in_reset = in_reset;
++}
++
++static void st7789v_te_tick(void *opaque)
++{
++    St7789vState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (s->te_high) {
++        s->te_high = false;
++        qemu_set_irq(s->te, 0);
++        timer_mod(s->te_timer, now + ST_FRAME_NS - ST_TE_PULSE_NS);
++    } else {
++        s->te_high = s->te_on;
++        qemu_set_irq(s->te, s->te_high);
++        timer_mod(s->te_timer, now + ST_TE_PULSE_NS);
++    }
++}
++
++static uint32_t st7789v_rgb(St7789vState *s, uint16_t px)
++{
++    if (!s->inverted) {
++        px = ~px;
++    }
++    unsigned r = (px >> 11) & 0x1f, g = (px >> 5) & 0x3f, b = px & 0x1f;
++
++    return ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
++}
++
++static void st7789v_update(void *opaque)
++{
++    St7789vState *s = opaque;
++    DisplaySurface *surface = qemu_console_surface(s->con);
++    uint32_t *dst;
++
++    if (!s->dirty) {
++        return;
++    }
++    s->dirty = false;
++    if (surface_width(surface) != s->width || surface_height(surface) != s->height) {
++        qemu_console_resize(s->con, s->width, s->height);
++        surface = qemu_console_surface(s->con);
++    }
++    dst = surface_data(surface);
++    for (unsigned row = 0; row < s->height; row++) {
++        for (unsigned col = 0; col < s->width; col++) {
++            /* Asleep or off, the panel shows black. */
++            dst[row * (surface_stride(surface) / 4) + col] =
++                (s->display_on && !s->sleeping) ?
++                st7789v_rgb(s, s->ram[row * ST_W + col]) : 0;
++        }
++    }
++    dpy_gfx_update(s->con, 0, 0, s->width, s->height);
++}
++
++static void st7789v_invalidate(void *opaque)
++{
++    St7789vState *s = opaque;
++
++    s->dirty = true;
++}
++
++static const GraphicHwOps st7789v_ops = {
++    .invalidate = st7789v_invalidate,
++    .gfx_update = st7789v_update,
++};
++
++static void st7789v_realize(SSIPeripheral *dev, Error **errp)
++{
++    St7789vState *s = ST7789V(dev);
++
++    if (s->width > ST_W || s->height > ST_H) {
++        error_setg(errp, "panel larger than the controller RAM");
++        return;
++    }
++    s->con = graphic_console_init(DEVICE(dev), 0, &st7789v_ops, s);
++    qemu_console_resize(s->con, s->width, s->height);
++    qdev_init_gpio_in_named(DEVICE(dev), st7789v_set_dc, "dc", 1);
++    qdev_init_gpio_in_named(DEVICE(dev), st7789v_set_reset, "reset", 1);
++    qdev_init_gpio_out_named(DEVICE(dev), &s->te, "te", 1);
++    s->te_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, st7789v_te_tick, s);
++}
++
++static void st7789v_reset(DeviceState *dev)
++{
++    St7789vState *s = ST7789V(dev);
++
++    st7789v_reset_state(s);
++    memset(s->ram, 0, sizeof(s->ram));
++    s->te_high = false;
++    timer_mod(s->te_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ST_FRAME_NS);
++}
++
++static const Property st7789v_properties[] = {
++    DEFINE_PROP_UINT32("width", St7789vState, width, 240),
++    DEFINE_PROP_UINT32("height", St7789vState, height, 240),
++};
++
++static const VMStateDescription vmstate_st7789v = {
++    .name = TYPE_ST7789V,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_SSI_PERIPHERAL(parent_obj, St7789vState),
++        VMSTATE_BOOL(dc, St7789vState),
++        VMSTATE_BOOL(in_reset, St7789vState),
++        VMSTATE_UINT8(cmd, St7789vState),
++        VMSTATE_UINT32(nparam, St7789vState),
++        VMSTATE_UINT8_ARRAY(param, St7789vState, 4),
++        VMSTATE_UINT16(xs, St7789vState),
++        VMSTATE_UINT16(xe, St7789vState),
++        VMSTATE_UINT16(ys, St7789vState),
++        VMSTATE_UINT16(ye, St7789vState),
++        VMSTATE_UINT16(x, St7789vState),
++        VMSTATE_UINT16(y, St7789vState),
++        VMSTATE_UINT8(pix_hi, St7789vState),
++        VMSTATE_BOOL(pix_half, St7789vState),
++        VMSTATE_UINT8(madctl, St7789vState),
++        VMSTATE_BOOL(little_endian, St7789vState),
++        VMSTATE_BOOL(inverted, St7789vState),
++        VMSTATE_BOOL(display_on, St7789vState),
++        VMSTATE_BOOL(sleeping, St7789vState),
++        VMSTATE_BOOL(te_on, St7789vState),
++        VMSTATE_BOOL(te_high, St7789vState),
++        VMSTATE_TIMER_PTR(te_timer, St7789vState),
++        VMSTATE_UINT16_ARRAY(ram, St7789vState, ST_W * ST_H),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void st7789v_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);
++
++    k->realize = st7789v_realize;
++    k->transfer = st7789v_transfer;
++    k->cs_polarity = SSI_CS_LOW;
++    device_class_set_legacy_reset(dc, st7789v_reset);
++    device_class_set_props(dc, st7789v_properties);
++    dc->vmsd = &vmstate_st7789v;
++}
++
++static const TypeInfo st7789v_info = {
++    .name = TYPE_ST7789V,
++    .parent = TYPE_SSI_PERIPHERAL,
++    .instance_size = sizeof(St7789vState),
++    .class_init = st7789v_class_init,
++};
++
++static void st7789v_register_types(void)
++{
++    type_register_static(&st7789v_info);
++}
++
++type_init(st7789v_register_types)

@@ -1,0 +1,52 @@
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 49a82a8..2b5bd1e 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -486,6 +486,7 @@ static void init_frameskip(void)
+  * afford to do unnecessary comparisons/switches
+  * inside the inner for loops */
+ 
++#ifndef GPSP_NO_COLOR_CORRECTION
+ static void video_post_process_cc(void)
+ {
+    const uint16_t *src = gba_screen_pixels;
+@@ -501,6 +502,7 @@ static void video_post_process_cc(void)
+       dst[i] = gba_cc_lut[((src_color & 0xFFC0) >> 1) | (src_color & 0x1F)];
+    }
+ }
++#endif
+ 
+ static void video_post_process_mix(void)
+ {
+@@ -546,6 +548,7 @@ static void video_post_process_mix(void)
+    }
+ }
+ 
++#ifndef GPSP_NO_COLOR_CORRECTION
+ static void video_post_process_cc_mix(void)
+ {
+    /* See video_post_process_mix for the loop-flatten + buffer-swap
+@@ -574,6 +577,7 @@ static void video_post_process_cc_mix(void)
+       gba_screen_pixels_prev = t;
+    }
+ }
++#endif
+ 
+ static void init_post_processing(void)
+ {
+@@ -623,11 +627,14 @@ static void init_post_processing(void)
+    {
+       bool mix_active = post_process_mix && (gba_screen_pixels_prev != NULL);
+ 
++#ifndef GPSP_NO_COLOR_CORRECTION
+       if (post_process_cc && mix_active)
+          video_post_process = video_post_process_cc_mix;
+       else if (post_process_cc)
+          video_post_process = video_post_process_cc;
+-      else if (mix_active)
++      else
++#endif
++      if (mix_active)
+          video_post_process = video_post_process_mix;
+    }
+ }

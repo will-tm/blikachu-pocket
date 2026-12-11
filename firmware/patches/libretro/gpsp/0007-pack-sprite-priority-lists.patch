@@ -1,0 +1,80 @@
+diff --git a/video.cc b/video.cc
+--- a/video.cc
++++ b/video.cc
+@@ -1191,7 +1191,10 @@
+   { {8, 16}, {8, 32}, {16, 32}, {32, 64} }
+ };
+ 
+-static u8 obj_priority_list[5][160][128];
++/* Each visible object belongs to one priority (including OBJ window).
++ * Keep one list per row, grouped by priority and stable in OAM order. */
++static u8 obj_priority_list[160][128];
++static u8 obj_priority_offset[5][160];
+ static u8 obj_priority_count[5][160];
+ static u8 obj_alpha_count[160];
+ 
+@@ -1666,7 +1669,7 @@
+   s32 vcount = read_ioreg(REG_VCOUNT);
+   s32 objn;
+   u32 objcnt = obj_priority_count[priority][vcount];
+-  u8 *objlist = obj_priority_list[priority][vcount];
++  u8 *objlist = obj_priority_list[vcount] + obj_priority_offset[priority][vcount];
+ 
+   // Render all the visible objects for this priority (back to front)
+   for (objn = objcnt-1; objn >= 0; objn--) {
+@@ -1757,6 +1760,8 @@
+   u32 row;
+   t_oam *oam_base = (t_oam*)oam_ram;
+   u16 rend_cycles[160];
++  u8 row_count[160] = {0};
++  u8 object_priority[128];
+ 
+   bool hblank_free = read_ioreg(REG_DISPCNT) & 0x20;
+   u16 max_rend_cycles = !sprite_limit ? REND_CYC_MAX :
+@@ -1827,7 +1832,8 @@
+           {
+             if (rend_cycles[row] < max_rend_cycles) {
+               u32 cur_cnt = obj_priority_count[obj_priority][row];
+-              obj_priority_list[obj_priority][row][cur_cnt] = obj_num;
++              obj_priority_list[row][row_count[row]++] = obj_num;
++              object_priority[obj_num] = obj_priority;
+               obj_priority_count[obj_priority][row] = cur_cnt + 1;
+               rend_cycles[row] += cyccnt;
+               // Mark the row as having semi-transparent objects
+@@ -1844,7 +1850,8 @@
+           {
+             if (rend_cycles[row] < max_rend_cycles) {
+               u32 cur_cnt = obj_priority_count[obj_priority][row];
+-              obj_priority_list[obj_priority][row][cur_cnt] = obj_num;
++              obj_priority_list[row][row_count[row]++] = obj_num;
++              object_priority[obj_num] = obj_priority;
+               obj_priority_count[obj_priority][row] = cur_cnt + 1;
+               rend_cycles[row] += cyccnt;
+             }
+@@ -1852,6 +1859,26 @@
+           break;
+         };
+       }
++    }
++  }
++
++  // Stable counting sort within each row preserves the original OAM order.
++  for (row = 0; row < 160; ++row)
++  {
++    u8 cursor[5];
++    unsigned offset = 0;
++    for (unsigned priority = 0; priority < 5; ++priority)
++    {
++      obj_priority_offset[priority][row] = offset;
++      cursor[priority] = offset;
++      offset += obj_priority_count[priority][row];
++    }
++    u8 unsorted[128];
++    memcpy(unsorted, obj_priority_list[row], row_count[row]);
++    for (unsigned i = 0; i < row_count[row]; ++i)
++    {
++      u8 object = unsorted[i];
++      obj_priority_list[row][cursor[object_priority[object]]++] = object;
+     }
+   }
+ }

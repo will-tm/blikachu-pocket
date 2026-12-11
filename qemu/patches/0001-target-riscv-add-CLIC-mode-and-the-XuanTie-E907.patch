@@ -1,0 +1,558 @@
+From cefe03fd74fcde20f0c993c652c93c9ace90f98a Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:00:28 -0500
+Subject: [PATCH 01/11] target/riscv: add CLIC mode and the XuanTie E907
+
+A hart with a core-local interrupt controller (CLIC) attached accepts
+mtvec mode 3. In that mode the controller ranks its inputs; the hart
+takes the winner when mstatus.MIE is set and its level exceeds both
+mintstatus.mil and the threshold. Trap entry records the interrupted
+level in mcause.mpil, raises mil, and either jumps through mtvt
+(selective hardware vectoring) or enters at the aligned mtvec base.
+mret restores mil from mcause.mpil, and mcause.MPP/MPIE alias mstatus.
+
+New CSRs: mtvt, mnxti (read-and-claim), mintstatus, mintthresh.
+
+The thead-e907 CPU is RV32IMAFC with M and U modes, the XuanTie
+extensions and its machine implementation CSRs (mxstatus, mhcr, mcor,
+mhint and neighbours), which read back what was written.
+---
+ target/riscv/cpu-qom.h    |   1 +
+ target/riscv/cpu.c        |  26 ++++++++
+ target/riscv/cpu.h        |  40 ++++++++++++
+ target/riscv/cpu_bits.h   |  15 +++++
+ target/riscv/cpu_helper.c | 132 +++++++++++++++++++++++++++++++++++++-
+ target/riscv/csr.c        | 108 ++++++++++++++++++++++++++++++-
+ target/riscv/op_helper.c  |   8 +++
+ target/riscv/th_csr.c     |  45 +++++++++++++
+ 8 files changed, 372 insertions(+), 3 deletions(-)
+
+diff --git a/target/riscv/cpu-qom.h b/target/riscv/cpu-qom.h
+index 30dcdcf..c85e5c7 100644
+--- a/target/riscv/cpu-qom.h
++++ b/target/riscv/cpu-qom.h
+@@ -52,6 +52,7 @@
+ #define TYPE_RISCV_CPU_SIFIVE_U34       RISCV_CPU_TYPE_NAME("sifive-u34")
+ #define TYPE_RISCV_CPU_SIFIVE_U54       RISCV_CPU_TYPE_NAME("sifive-u54")
+ #define TYPE_RISCV_CPU_THEAD_C906       RISCV_CPU_TYPE_NAME("thead-c906")
++#define TYPE_RISCV_CPU_THEAD_E907       RISCV_CPU_TYPE_NAME("thead-e907")
+ #define TYPE_RISCV_CPU_VEYRON_V1        RISCV_CPU_TYPE_NAME("veyron-v1")
+ #define TYPE_RISCV_CPU_TT_ASCALON       RISCV_CPU_TYPE_NAME("tt-ascalon")
+ #define TYPE_RISCV_CPU_XIANGSHAN_NANHU  RISCV_CPU_TYPE_NAME("xiangshan-nanhu")
+diff --git a/target/riscv/cpu.c b/target/riscv/cpu.c
+index 8ac935a..d3dddf1 100644
+--- a/target/riscv/cpu.c
++++ b/target/riscv/cpu.c
+@@ -674,6 +674,7 @@ bool riscv_cpu_has_work(CPUState *cs)
+      * mode and delegation registers, but respect individual enables
+      */
+     return riscv_cpu_all_pending(env) != 0 ||
++        riscv_cpu_clic_has_work(env) ||
+         riscv_cpu_sirq_pending(env) != RISCV_EXCP_NONE ||
+         riscv_cpu_vsirq_pending(env) != RISCV_EXCP_NONE;
+ }
+@@ -3065,6 +3066,31 @@ static const TypeInfo riscv_cpu_type_infos[] = {
+     DEFINE_RISCV_CPU(TYPE_RISCV_CPU_SIFIVE_E31, TYPE_RISCV_CPU_SIFIVE_E,
+         .misa_mxl_max = MXL_RV32
+     ),
++
++    /* XuanTie E907 (Bouffalo BL616/BL618): RV32IMAFC, M/U, CLIC-capable. */
++    DEFINE_RISCV_CPU(TYPE_RISCV_CPU_THEAD_E907, TYPE_RISCV_VENDOR_CPU,
++        .misa_mxl_max = MXL_RV32,
++        .misa_ext = RVI | RVM | RVA | RVF | RVC | RVU,
++        .priv_spec = PRIV_VERSION_1_11_0,
++        .cfg.max_satp_mode = VM_1_10_MBARE,
++        .cfg.ext_zicsr = true,
++        .cfg.ext_zifencei = true,
++        .cfg.ext_zicntr = true,
++        .cfg.ext_xtheadba = true,
++        .cfg.ext_xtheadbb = true,
++        .cfg.ext_xtheadbs = true,
++        .cfg.ext_xtheadcmo = true,
++        .cfg.ext_xtheadcondmov = true,
++        .cfg.ext_xtheadmac = true,
++        .cfg.ext_xtheadmemidx = true,
++        .cfg.ext_xtheadmempair = true,
++        .cfg.ext_xtheadsync = true,
++        .cfg.pmp = true,
++        .cfg.mvendorid = THEAD_VENDOR_ID,
++#ifndef CONFIG_USER_ONLY
++        .custom_csrs = th_e907_csr_list,
++#endif
++    ),
+     DEFINE_RISCV_CPU(TYPE_RISCV_CPU_SIFIVE_E34, TYPE_RISCV_CPU_SIFIVE_E,
+         .misa_mxl_max = MXL_RV32,
+         .misa_ext = RVF,  /* IMAFCU */
+diff --git a/target/riscv/cpu.h b/target/riscv/cpu.h
+index 35d1f63..edb4bec 100644
+--- a/target/riscv/cpu.h
++++ b/target/riscv/cpu.h
+@@ -37,6 +37,25 @@
+ 
+ typedef struct CPUArchState CPURISCVState;
+ 
++/*
++ * Core-local interrupt controller (CLIC) attached to a hart. The
++ * controller ranks its pending and enabled inputs; the hart decides
++ * whether to take the result against mintstatus and the thresholds.
++ */
++typedef struct RISCVCLICInterface {
++    /*
++     * Highest-ranked pending and enabled input: returns its number,
++     * or -1 for none. *level is its interrupt level, *shv is set for
++     * selective hardware vectoring.
++     */
++    int (*best)(void *opaque, int *level, bool *shv);
++    /* Claimed: an edge-triggered input's pending bit clears. */
++    void (*claim)(void *opaque, int irq);
++    /* Memory-mapped level threshold (mth), 0 when absent. */
++    int (*threshold)(void *opaque);
++    void *opaque;
++} RISCVCLICInterface;
++
+ #define CPU_RESOLVING_TYPE TYPE_RISCV_CPU
+ 
+ #if defined(TARGET_RISCV32)
+@@ -508,6 +527,17 @@ struct CPUArchState {
+     uint64_t rnmip;
+     uint64_t rnmi_irqvec;
+     uint64_t rnmi_excpvec;
++
++#ifndef CONFIG_USER_ONLY
++    /* CLIC (mtvec.MODE == 3) */
++    const RISCVCLICInterface *clic;
++    target_ulong mtvt;
++    target_ulong mintthresh;
++    target_ulong mintstatus; /* mil in bits 31:24 */
++
++    /* T-Head machine-mode implementation CSRs 0x7c0-0x7ff */
++    target_ulong th_mcsr[64];
++#endif
+ };
+ 
+ /*
+@@ -984,6 +1014,16 @@ const char *satp_mode_str(uint8_t satp_mode, bool is_32_bit);
+ 
+ /* In th_csr.c */
+ extern const RISCVCSR th_csr_list[];
++extern const RISCVCSR th_e907_csr_list[];
++
++#ifndef CONFIG_USER_ONLY
++/* CLIC support (cpu_helper.c) */
++void riscv_cpu_set_clic(CPURISCVState *env, const RISCVCLICInterface *clic);
++bool riscv_cpu_clic_mode(CPURISCVState *env);
++int riscv_cpu_clic_pending(CPURISCVState *env);
++void riscv_cpu_clic_update(CPURISCVState *env);
++bool riscv_cpu_clic_has_work(CPURISCVState *env);
++#endif
+ 
+ /* Implemented in mips_csr.c */
+ extern const RISCVCSR mips_csr_list[];
+diff --git a/target/riscv/cpu_bits.h b/target/riscv/cpu_bits.h
+index b62dd82..c2b1674 100644
+--- a/target/riscv/cpu_bits.h
++++ b/target/riscv/cpu_bits.h
+@@ -171,6 +171,21 @@
+ 
+ /* Machine-Level Window to Indirectly Accessed Registers (AIA) */
+ #define CSR_MISELECT        0x350
++
++/* Core-local interrupt controller (CLIC) */
++#define CSR_MTVT            0x307
++#define CSR_MNXTI           0x345
++#define CSR_MINTSTATUS_NUCLEI 0x346
++#define CSR_MINTTHRESH      0x347
++#define CSR_MINTSTATUS      0xfb1
++
++/* mcause fields in CLIC mode */
++#define MCAUSE_CLIC_EXCCODE 0x00000fff
++#define MCAUSE_CLIC_MPIL    0x00ff0000
++#define MCAUSE_CLIC_MPIE    0x08000000
++#define MCAUSE_CLIC_MPP     0x30000000
++#define MCAUSE_CLIC_MINHV   0x40000000
++#define MINTSTATUS_MIL      0xff000000
+ #define CSR_MIREG           0x351
+ 
+ /* Machine Indirect Register Alias */
+diff --git a/target/riscv/cpu_helper.c b/target/riscv/cpu_helper.c
+index dd6c861..b90f9c7 100644
+--- a/target/riscv/cpu_helper.c
++++ b/target/riscv/cpu_helper.c
+@@ -466,12 +466,132 @@ int riscv_cpu_vsirq_pending(CPURISCVState *env)
+                                     (irqs | irqs_f_vs), env->hviprio);
+ }
+ 
++void riscv_cpu_set_clic(CPURISCVState *env, const RISCVCLICInterface *clic)
++{
++    env->clic = clic;
++}
++
++bool riscv_cpu_clic_mode(CPURISCVState *env)
++{
++    return env->clic && (env->mtvec & 3) == 3;
++}
++
++/* Effective level threshold: the larger of mintthresh and the mapped mth. */
++static int riscv_clic_threshold(CPURISCVState *env)
++{
++    int mth = env->clic->threshold ? env->clic->threshold(env->clic->opaque) : 0;
++
++    return MAX((int)(env->mintthresh & 0xff), mth);
++}
++
++/*
++ * The CLIC interrupt the hart takes now, or RISCV_EXCP_NONE. An interrupt
++ * preempts when its level exceeds both the current level (mintstatus.mil)
++ * and the threshold; M-mode needs mstatus.MIE.
++ */
++int riscv_cpu_clic_pending(CPURISCVState *env)
++{
++    int level, irq;
++    bool shv;
++
++    if (!riscv_cpu_clic_mode(env)) {
++        return RISCV_EXCP_NONE;
++    }
++    if (env->priv == PRV_M && !get_field(env->mstatus, MSTATUS_MIE)) {
++        return RISCV_EXCP_NONE;
++    }
++    irq = env->clic->best(env->clic->opaque, &level, &shv);
++    if (irq < 0) {
++        return RISCV_EXCP_NONE;
++    }
++    if (env->priv == PRV_M &&
++        level <= MAX((int)get_field(env->mintstatus, MINTSTATUS_MIL),
++                     riscv_clic_threshold(env))) {
++        return RISCV_EXCP_NONE;
++    }
++    return irq;
++}
++
++/* True while any CLIC input is pending and enabled (WFI wake-up). */
++static bool riscv_cpu_clic_any(CPURISCVState *env)
++{
++    int level;
++    bool shv;
++
++    return riscv_cpu_clic_mode(env) &&
++           env->clic->best(env->clic->opaque, &level, &shv) >= 0;
++}
++
++void riscv_cpu_clic_update(CPURISCVState *env)
++{
++    riscv_cpu_interrupt(env);
++}
++
++bool riscv_cpu_clic_has_work(CPURISCVState *env)
++{
++    return riscv_cpu_clic_any(env);
++}
++
++/*
++ * Trap entry in CLIC mode. All traps go to M-mode. mcause records the
++ * interrupted level (mpil); interrupts raise mintstatus.mil to their own
++ * level. Selectively hardware-vectored interrupts jump through mtvt; all
++ * other traps enter at the 64-byte aligned mtvec base.
++ */
++static void riscv_clic_do_interrupt(CPUState *cs, bool async,
++                                    target_ulong cause, target_ulong tval)
++{
++    CPURISCVState *env = cpu_env(cs);
++    target_ulong mil = get_field(env->mintstatus, MINTSTATUS_MIL);
++    uint64_t s = env->mstatus;
++
++    s = set_field(s, MSTATUS_MPIE, get_field(s, MSTATUS_MIE));
++    s = set_field(s, MSTATUS_MPP, env->priv);
++    s = set_field(s, MSTATUS_MIE, 0);
++    env->mstatus = s;
++    env->mcause = (async ? 0x80000000u : 0) | (mil << 16) |
++                  (cause & MCAUSE_CLIC_EXCCODE);
++    env->mepc = env->pc;
++    env->mtval = tval;
++    env->pc = env->mtvec & ~(target_ulong)0x3f;
++
++    if (async) {
++        int level;
++        bool shv;
++        int irq = env->clic->best(env->clic->opaque, &level, &shv);
++
++        if (irq == (int)cause) {
++            env->mintstatus = set_field(env->mintstatus, MINTSTATUS_MIL,
++                                        level);
++            if (shv) {
++                MemTxResult res;
++                uint32_t vec;
++
++                env->clic->claim(env->clic->opaque, irq);
++                vec = address_space_ldl(cs->as, env->mtvt + 4 * irq,
++                                        MEMTXATTRS_UNSPECIFIED, &res);
++                if (res == MEMTX_OK) {
++                    env->pc = vec & ~(target_ulong)1;
++                } else {
++                    env->mcause |= MCAUSE_CLIC_MINHV;
++                }
++            }
++        }
++    }
++    riscv_cpu_set_mode(env, PRV_M, false);
++    env->elp = false;
++}
++
+ static int riscv_cpu_local_irq_pending(CPURISCVState *env)
+ {
+     uint64_t irqs, pending, mie, hsie, vsie, irqs_f, irqs_f_vs;
+     uint64_t vsbits, irq_delegated;
+     int virq;
+ 
++    if (riscv_cpu_clic_mode(env)) {
++        return riscv_cpu_clic_pending(env);
++    }
++
+     /* Priority: RNMI > Other interrupt. */
+     if (riscv_cpu_cfg(env)->ext_smrnmi) {
+         /* If mnstatus.NMIE == 0, all interrupts are disabled. */
+@@ -736,7 +856,7 @@ void riscv_cpu_interrupt(CPURISCVState *env)
+ 
+     vstip = env->vstime_irq ? MIP_VSTIP : 0;
+ 
+-    if (env->mip | vsgein | vstip | irqf) {
++    if (env->mip | vsgein | vstip | irqf || riscv_cpu_clic_any(env)) {
+         cpu_interrupt(cs, CPU_INTERRUPT_HARD);
+     } else {
+         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
+@@ -2285,6 +2405,16 @@ void riscv_cpu_do_interrupt(CPUState *cs)
+                   __func__, env->mhartid, async, cause, env->pc, tval,
+                   riscv_cpu_get_trap_name(cause, async));
+ 
++    if (riscv_cpu_clic_mode(env)) {
++        riscv_clic_do_interrupt(cs, async, cause, tval);
++        if (async) {
++            qemu_plugin_vcpu_interrupt_cb(cs, last_pc);
++        } else {
++            qemu_plugin_vcpu_exception_cb(cs, last_pc);
++        }
++        return;
++    }
++
+     mode = env->priv <= PRV_S && cause < 64 &&
+         (((deleg >> cause) & 1) || s_injected || vs_injected) ? PRV_S : PRV_M;
+ 
+diff --git a/target/riscv/csr.c b/target/riscv/csr.c
+index a752815..98372ee 100644
+--- a/target/riscv/csr.c
++++ b/target/riscv/csr.c
+@@ -2983,8 +2983,11 @@ static RISCVException read_mtvec(CPURISCVState *env, int csrno,
+ static RISCVException write_mtvec(CPURISCVState *env, int csrno,
+                                   target_ulong val, uintptr_t ra)
+ {
+-    /* bits [1:0] encode mode; 0 = direct, 1 = vectored, 2 >= reserved */
+-    if ((val & 3) < 2) {
++    /*
++     * bits [1:0] encode mode; 0 = direct, 1 = vectored, 3 = CLIC when the
++     * hart has one, 2 = reserved
++     */
++    if ((val & 3) < 2 || ((val & 3) == 3 && env->clic)) {
+         env->mtvec = val;
+     } else {
+         qemu_log_mask(LOG_UNIMP, "CSR_MTVEC: reserved mode not supported\n");
+@@ -3119,10 +3122,16 @@ static RISCVException write_mepc(CPURISCVState *env, int csrno,
+     return RISCV_EXCP_NONE;
+ }
+ 
++/* In CLIC mode mcause.MPP and mcause.MPIE are aliases of mstatus fields. */
+ static RISCVException read_mcause(CPURISCVState *env, int csrno,
+                                   target_ulong *val)
+ {
+     *val = env->mcause;
++    if (riscv_cpu_clic_mode(env)) {
++        *val &= ~(target_ulong)(MCAUSE_CLIC_MPP | MCAUSE_CLIC_MPIE);
++        *val |= get_field(env->mstatus, MSTATUS_MPP) << 28;
++        *val |= get_field(env->mstatus, MSTATUS_MPIE) << 27;
++    }
+     return RISCV_EXCP_NONE;
+ }
+ 
+@@ -3130,6 +3139,93 @@ static RISCVException write_mcause(CPURISCVState *env, int csrno,
+                                    target_ulong val, uintptr_t ra)
+ {
+     env->mcause = val;
++    if (riscv_cpu_clic_mode(env)) {
++        env->mstatus = set_field(env->mstatus, MSTATUS_MPP, (val >> 28) & 3);
++        env->mstatus = set_field(env->mstatus, MSTATUS_MPIE, (val >> 27) & 1);
++    }
++    return RISCV_EXCP_NONE;
++}
++
++static RISCVException clic(CPURISCVState *env, int csrno)
++{
++    return env->clic ? RISCV_EXCP_NONE : RISCV_EXCP_ILLEGAL_INST;
++}
++
++static RISCVException read_mtvt(CPURISCVState *env, int csrno,
++                                target_ulong *val)
++{
++    *val = env->mtvt;
++    return RISCV_EXCP_NONE;
++}
++
++static RISCVException write_mtvt(CPURISCVState *env, int csrno,
++                                 target_ulong val, uintptr_t ra)
++{
++    env->mtvt = val & ~(target_ulong)0x3f;
++    return RISCV_EXCP_NONE;
++}
++
++static RISCVException read_mintstatus(CPURISCVState *env, int csrno,
++                                      target_ulong *val)
++{
++    *val = env->mintstatus;
++    return RISCV_EXCP_NONE;
++}
++
++static RISCVException read_mintthresh(CPURISCVState *env, int csrno,
++                                      target_ulong *val)
++{
++    *val = env->mintthresh;
++    return RISCV_EXCP_NONE;
++}
++
++static RISCVException write_mintthresh(CPURISCVState *env, int csrno,
++                                       target_ulong val, uintptr_t ra)
++{
++    env->mintthresh = val & 0xff;
++    riscv_cpu_clic_update(env);
++    return RISCV_EXCP_NONE;
++}
++
++/*
++ * mnxti: a CSR write modifies mstatus (MIE); the read returns the mtvt
++ * entry of the highest-ranked non-vectored interrupt above the interrupted
++ * level (mcause.mpil) and the threshold, or 0. When the instruction writes,
++ * that interrupt is claimed: mil and mcause.exccode take its level and
++ * number, and an edge-triggered pending bit clears.
++ */
++static RISCVException rmw_mnxti(CPURISCVState *env, int csrno,
++                                target_ulong *ret_val,
++                                target_ulong new_val, target_ulong wr_mask)
++{
++    int level, irq, mpil;
++    bool shv;
++
++    wr_mask &= MSTATUS_MIE;
++    env->mstatus = (env->mstatus & ~wr_mask) | (new_val & wr_mask);
++
++    if (!ret_val) {
++        return RISCV_EXCP_NONE;
++    }
++    *ret_val = 0;
++    if (!riscv_cpu_clic_mode(env)) {
++        return RISCV_EXCP_NONE;
++    }
++    irq = env->clic->best(env->clic->opaque, &level, &shv);
++    mpil = get_field(env->mcause, MCAUSE_CLIC_MPIL);
++    if (irq < 0 || shv) {
++        return RISCV_EXCP_NONE;
++    }
++    int mth = env->clic->threshold ? env->clic->threshold(env->clic->opaque) : 0;
++    if (level <= MAX(mpil, MAX((int)(env->mintthresh & 0xff), mth))) {
++        return RISCV_EXCP_NONE;
++    }
++    *ret_val = env->mtvt + 4 * irq;
++    if (wr_mask) {
++        env->mintstatus = set_field(env->mintstatus, MINTSTATUS_MIL, level);
++        env->mcause = (env->mcause & ~(target_ulong)MCAUSE_CLIC_EXCCODE) | irq;
++        env->clic->claim(env->clic->opaque, irq);
++    }
+     return RISCV_EXCP_NONE;
+ }
+ 
+@@ -5878,6 +5974,14 @@ riscv_csr_operations csr_ops[CSR_TABLE_SIZE] = {
+                        NULL, read_mscratch_i128, write_mscratch_i128   },
+     [CSR_MEPC]     = { "mepc",     any,  read_mepc,     write_mepc     },
+     [CSR_MCAUSE]   = { "mcause",   any,  read_mcause,   write_mcause   },
++
++    /* Core-local interrupt controller */
++    [CSR_MTVT]       = { "mtvt",       clic, read_mtvt,  write_mtvt      },
++    [CSR_MNXTI]      = { "mnxti",      clic, NULL, NULL, rmw_mnxti       },
++    [CSR_MINTSTATUS] = { "mintstatus", clic, read_mintstatus             },
++    [CSR_MINTSTATUS_NUCLEI] = { "mintstatus", clic, read_mintstatus      },
++    [CSR_MINTTHRESH] = { "mintthresh", clic, read_mintthresh,
++                         write_mintthresh                                },
+     [CSR_MTVAL]    = { "mtval",    any,  read_mtval,    write_mtval    },
+     [CSR_MIP]      = { "mip",      any,  NULL,    NULL, rmw_mip        },
+ 
+diff --git a/target/riscv/op_helper.c b/target/riscv/op_helper.c
+index 6ccc127..9545169 100644
+--- a/target/riscv/op_helper.c
++++ b/target/riscv/op_helper.c
+@@ -413,6 +413,14 @@ target_ulong helper_mret(CPURISCVState *env)
+ 
+     check_ret_from_m_mode(env, retpc, prev_priv, ra);
+ 
++#ifndef CONFIG_USER_ONLY
++    /* CLIC: return to the interrupted context's level. */
++    if (riscv_cpu_clic_mode(env)) {
++        env->mintstatus = set_field(env->mintstatus, MINTSTATUS_MIL,
++                                    get_field(env->mcause, MCAUSE_CLIC_MPIL));
++    }
++#endif
++
+     target_ulong prev_virt = get_field(env->mstatus, MSTATUS_MPV) &&
+                              (prev_priv != PRV_M);
+     mstatus = set_field(mstatus, MSTATUS_MIE,
+diff --git a/target/riscv/th_csr.c b/target/riscv/th_csr.c
+index 49eb7bb..7df110c 100644
+--- a/target/riscv/th_csr.c
++++ b/target/riscv/th_csr.c
+@@ -49,6 +49,51 @@ static RISCVException read_th_sxstatus(CPURISCVState *env, int csrno,
+     return RISCV_EXCP_NONE;
+ }
+ 
++static RISCVException mmode(CPURISCVState *env, int csrno)
++{
++    return env->priv == PRV_M ? RISCV_EXCP_NONE : RISCV_EXCP_ILLEGAL_INST;
++}
++
++/*
++ * E907 implementation CSRs (mxstatus, mhcr, mcor, mhint, ...). Cache and
++ * branch-prediction controls have no effect under TCG; the values written
++ * read back.
++ */
++static RISCVException read_th_mcsr(CPURISCVState *env, int csrno,
++                                   target_ulong *val)
++{
++    *val = env->th_mcsr[csrno - 0x7c0];
++    return RISCV_EXCP_NONE;
++}
++
++static RISCVException write_th_mcsr(CPURISCVState *env, int csrno,
++                                    target_ulong val, uintptr_t ra)
++{
++    env->th_mcsr[csrno - 0x7c0] = val;
++    return RISCV_EXCP_NONE;
++}
++
++#define TH_MCSR(no, nm) { \
++        .csrno = (no), \
++        .insertion_test = test_thead_mvendorid, \
++        .csr_ops = { nm, mmode, read_th_mcsr, write_th_mcsr } \
++    }
++
++const RISCVCSR th_e907_csr_list[] = {
++    TH_MCSR(0x7c0, "mxstatus"),
++    TH_MCSR(0x7c1, "mhcr"),
++    TH_MCSR(0x7c2, "mcor"),
++    TH_MCSR(0x7c3, "mccr2"),
++    TH_MCSR(0x7c5, "mhint"),
++    TH_MCSR(0x7c6, "mrmr"),
++    TH_MCSR(0x7c7, "mrvbr"),
++    TH_MCSR(0x7d0, "mcer2"),
++    TH_MCSR(0x7e0, "mhint2"),
++    TH_MCSR(0x7e1, "mhint3"),
++    TH_MCSR(0x7e2, "mhint4"),
++    { }
++};
++
+ const RISCVCSR th_csr_list[] = {
+     {
+         .csrno = CSR_TH_SXSTATUS,

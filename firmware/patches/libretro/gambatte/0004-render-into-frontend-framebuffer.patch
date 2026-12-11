@@ -1,0 +1,33 @@
+--- a/libgambatte/libretro/libretro.cpp
++++ b/libgambatte/libretro/libretro.cpp
+@@ -2932,6 +2932,20 @@
+       return;
+    }
+ 
++#ifdef VIDEO_RGB565
++   /* Request the full padded pitch so the core and its blend history
++    * use the same layout as the private fallback buffer. */
++   gambatte::video_pixel_t *owned_video_buf = video_buf;
++   struct retro_framebuffer fb = {};
++   fb.width = VIDEO_PITCH;
++   fb.height = VIDEO_HEIGHT;
++   fb.access_flags = RETRO_MEMORY_ACCESS_WRITE;
++   if (environ_cb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, &fb) &&
++       fb.data && fb.format == RETRO_PIXEL_FORMAT_RGB565 &&
++       fb.pitch == VIDEO_PITCH * sizeof(gambatte::video_pixel_t))
++      video_buf = static_cast<gambatte::video_pixel_t*>(fb.data);
++#endif
++
+    union
+    {
+       gambatte::uint_least32_t u32[SOUND_BUFF_SIZE];
+@@ -2964,6 +2978,9 @@
+       blend_frames();
+ 
+    video_cb(video_buf, VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_PITCH * sizeof(gambatte::video_pixel_t));
++#ifdef VIDEO_RGB565
++   video_buf = owned_video_buf;
++#endif
+ 
+    if (use_cc_resampler)
+       CC_renderaudio((audio_frame_t*)sound_buf.u32, samples);

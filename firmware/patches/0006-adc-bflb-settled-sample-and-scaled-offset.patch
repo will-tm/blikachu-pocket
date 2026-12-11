@@ -1,0 +1,32 @@
+diff --git a/drivers/adc/adc_bflb.c b/drivers/adc/adc_bflb.c
+index 2761a2646e9..368feee7be4 100644
+--- a/drivers/adc/adc_bflb.c
++++ b/drivers/adc/adc_bflb.c
+@@ -391,7 +391,10 @@ static int adc_bflb_read(const struct device *dev,
+ 
+ 	adc_bflb_trigger(dev);
+ 
+-	for (size_t i = 0; i < nb_samples && !sys_timepoint_expired(end_timeout); i++) {
++	/* The first conversion after a start has not settled. */
++	ret = adc_bflb_read_one(dev, &tmp);
++	for (size_t i = 0; i < nb_samples && !sys_timepoint_expired(end_timeout) && ret == 0;
++	     i++) {
+ 		for (size_t j = 0; j < chan_nb && !sys_timepoint_expired(end_timeout); j++) {
+ 			ret = adc_bflb_read_one(dev, &tmp);
+ 			while (((tmp & ADC_RESULT_POSITIVE_INPUT)
+@@ -404,9 +407,13 @@ static int adc_bflb_read(const struct device *dev,
+ 				&& ret == 0) {
+ 				ret = adc_bflb_read_one(dev, &tmp);
+ 			}
++			/* cal_off is measured at 16-bit resolution. */
++			float value = ((tmp & ADC_RESULT) >> (16U - sequence->resolution))
++				/ data->cal_coe
++				- (data->cal_off >> (16U - sequence->resolution));
++
+ 			((uint16_t *)sequence->buffer)[i * chan_nb + j] =
+-				((tmp & ADC_RESULT) >> (16U - sequence->resolution))
+-				/ data->cal_coe - data->cal_off;
++				value > 0.0f ? (uint16_t)value : 0U;
+ 		}
+ 	}
+ 

@@ -1,0 +1,270 @@
+From 5adbf60fdfe36b7ae372da46fd11531f0fe2cc0d Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:00:28 -0500
+Subject: [PATCH 04/11] hw/char: add the Bouffalo Lab BL61x UART
+
+FIFO registers, interrupt status/mask/clear/enable and a 32-byte RX
+FIFO. Transmission is immediate, so the TX FIFO always reports free.
+---
+ hw/char/Kconfig     |   3 +
+ hw/char/bflb_uart.c | 224 ++++++++++++++++++++++++++++++++++++++++++++
+ hw/char/meson.build |   1 +
+ 3 files changed, 228 insertions(+)
+ create mode 100644 hw/char/bflb_uart.c
+
+diff --git a/hw/char/Kconfig b/hw/char/Kconfig
+index 020c0a8..868ebe8 100644
+--- a/hw/char/Kconfig
++++ b/hw/char/Kconfig
+@@ -82,6 +82,9 @@ config MCHP_PFSOC_MMUART
+     bool
+     select SERIAL
+ 
++config BFLB_UART
++    bool
++
+ config SIFIVE_UART
+     bool
+ 
+diff --git a/hw/char/bflb_uart.c b/hw/char/bflb_uart.c
+new file mode 100644
+index 0000000..e373553
+--- /dev/null
++++ b/hw/char/bflb_uart.c
+@@ -0,0 +1,224 @@
++/*
++ * Bouffalo Lab BL61x UART.
++ *
++ * Transmission is immediate: the TX FIFO always reports all 32 slots free
++ * and the line is never busy. Received bytes queue in a 32-byte RX FIFO.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/fifo8.h"
++#include "chardev/char-fe.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "migration/vmstate.h"
++
++#define TYPE_BFLB_UART "bflb.uart"
++OBJECT_DECLARE_SIMPLE_TYPE(BflbUartState, BFLB_UART)
++
++#define UART_REGS        0x100
++#define UART_FIFO_DEPTH  32
++
++#define R_INT_STS        (0x20 / 4)
++#define R_INT_MASK       (0x24 / 4)
++#define R_INT_CLEAR      (0x28 / 4)
++#define R_INT_EN         (0x2c / 4)
++#define R_STATUS         (0x30 / 4)
++#define R_FIFO_CONFIG_0  (0x80 / 4)
++#define R_FIFO_CONFIG_1  (0x84 / 4)
++#define R_FIFO_WDATA     (0x88 / 4)
++#define R_FIFO_RDATA     (0x8c / 4)
++
++#define INT_UTX_END      BIT(0)
++#define INT_UTX_FIFO     BIT(2)
++#define INT_URX_FIFO     BIT(3)
++#define INT_URX_RTO      BIT(4)
++
++#define FIFO0_TX_CLR     BIT(2)
++#define FIFO0_RX_CLR     BIT(3)
++
++struct BflbUartState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mmio;
++    CharFrontend chr;
++    qemu_irq irq;
++    Fifo8 rx;
++    uint32_t regs[UART_REGS / 4];
++    uint32_t sticky; /* UTX_END and URX_RTO until cleared */
++};
++
++static uint32_t uart_status(BflbUartState *s)
++{
++    uint32_t fc1 = s->regs[R_FIFO_CONFIG_1];
++    uint32_t tx_th = (fc1 >> 16) & 0x1f;
++    uint32_t rx_th = (fc1 >> 24) & 0x1f;
++    uint32_t sts = s->sticky;
++
++    if (UART_FIFO_DEPTH > tx_th) {
++        sts |= INT_UTX_FIFO;
++    }
++    if (fifo8_num_used(&s->rx) > rx_th) {
++        sts |= INT_URX_FIFO;
++    }
++    return sts;
++}
++
++static void uart_update(BflbUartState *s)
++{
++    uint32_t sts = uart_status(s);
++
++    qemu_set_irq(s->irq, (sts & ~s->regs[R_INT_MASK] &
++                          s->regs[R_INT_EN]) != 0);
++}
++
++static uint64_t uart_read(void *opaque, hwaddr addr, unsigned size)
++{
++    BflbUartState *s = opaque;
++    uint32_t val;
++
++    switch (addr / 4) {
++    case R_INT_STS:
++        return uart_status(s);
++    case R_STATUS:
++        return 0;
++    case R_FIFO_CONFIG_1:
++        return (s->regs[R_FIFO_CONFIG_1] & 0xffff0000) |
++               (fifo8_num_used(&s->rx) << 8) | UART_FIFO_DEPTH;
++    case R_FIFO_RDATA:
++        val = fifo8_is_empty(&s->rx) ? 0 : fifo8_pop(&s->rx);
++        if (fifo8_is_empty(&s->rx)) {
++            s->sticky &= ~INT_URX_RTO;
++        }
++        qemu_chr_fe_accept_input(&s->chr);
++        uart_update(s);
++        return val;
++    default:
++        return s->regs[addr / 4];
++    }
++}
++
++static void uart_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    BflbUartState *s = opaque;
++    uint8_t ch;
++
++    switch (addr / 4) {
++    case R_INT_STS:
++    case R_STATUS:
++    case R_FIFO_RDATA:
++        break;
++    case R_INT_CLEAR:
++        s->sticky &= ~(val & (INT_UTX_END | INT_URX_RTO));
++        break;
++    case R_FIFO_CONFIG_0:
++        if (val & FIFO0_RX_CLR) {
++            fifo8_reset(&s->rx);
++            s->sticky &= ~INT_URX_RTO;
++        }
++        s->regs[R_FIFO_CONFIG_0] = val & ~(FIFO0_TX_CLR | FIFO0_RX_CLR);
++        break;
++    case R_FIFO_WDATA:
++        ch = val;
++        qemu_chr_fe_write_all(&s->chr, &ch, 1);
++        s->sticky |= INT_UTX_END;
++        break;
++    default:
++        s->regs[addr / 4] = val;
++        break;
++    }
++    uart_update(s);
++}
++
++static const MemoryRegionOps uart_ops = {
++    .read = uart_read,
++    .write = uart_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static int uart_can_receive(void *opaque)
++{
++    BflbUartState *s = opaque;
++
++    return fifo8_num_free(&s->rx);
++}
++
++static void uart_receive(void *opaque, const uint8_t *buf, int size)
++{
++    BflbUartState *s = opaque;
++
++    fifo8_push_all(&s->rx, buf, MIN(size, fifo8_num_free(&s->rx)));
++    s->sticky |= INT_URX_RTO;
++    uart_update(s);
++}
++
++static void uart_realize(DeviceState *dev, Error **errp)
++{
++    BflbUartState *s = BFLB_UART(dev);
++
++    memory_region_init_io(&s->mmio, OBJECT(dev), &uart_ops, s,
++                          TYPE_BFLB_UART, UART_REGS);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mmio);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    fifo8_create(&s->rx, UART_FIFO_DEPTH);
++    qemu_chr_fe_set_handlers(&s->chr, uart_can_receive, uart_receive,
++                             NULL, NULL, s, NULL, true);
++}
++
++static void uart_reset(DeviceState *dev)
++{
++    BflbUartState *s = BFLB_UART(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[R_FIFO_CONFIG_1] = (0x0f << 16) | (0x0f << 24);
++    s->sticky = 0;
++    fifo8_reset(&s->rx);
++}
++
++static const Property uart_properties[] = {
++    DEFINE_PROP_CHR("chardev", BflbUartState, chr),
++};
++
++static const VMStateDescription vmstate_uart = {
++    .name = TYPE_BFLB_UART,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, BflbUartState, UART_REGS / 4),
++        VMSTATE_UINT32(sticky, BflbUartState),
++        VMSTATE_FIFO8(rx, BflbUartState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void uart_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = uart_realize;
++    device_class_set_legacy_reset(dc, uart_reset);
++    device_class_set_props(dc, uart_properties);
++    dc->vmsd = &vmstate_uart;
++}
++
++static const TypeInfo uart_info = {
++    .name = TYPE_BFLB_UART,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(BflbUartState),
++    .class_init = uart_class_init,
++};
++
++static void uart_register_types(void)
++{
++    type_register_static(&uart_info);
++}
++
++type_init(uart_register_types)
+diff --git a/hw/char/meson.build b/hw/char/meson.build
+index fc3d7ee..2fdcfaf 100644
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -32,6 +32,7 @@ system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_uart.c'))
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_aux.c'))
+ system_ss.add(when: 'CONFIG_RENESAS_SCI', if_true: files('renesas_sci.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_UART', if_true: files('sifive_uart.c'))
++system_ss.add(when: 'CONFIG_BFLB_UART', if_true: files('bflb_uart.c'))
+ system_ss.add(when: 'CONFIG_SH_SCI', if_true: files('sh_serial.c'))
+ system_ss.add(when: 'CONFIG_STM32F2XX_USART', if_true: files('stm32f2xx_usart.c'))
+ system_ss.add(when: 'CONFIG_STM32L4X5_USART', if_true: files('stm32l4x5_usart.c'))

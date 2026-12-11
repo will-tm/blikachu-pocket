@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Stock bflb-mcu-tool-uart with W25Q512JV support and a reset after flashing.
+
+The vendor capacity decoder computes a negative shift for Winbond's 0x20
+capacity code (JEDEC ef4020), so that chip's size is supplied here.
+The board's only flash is that W25Q512JV: its profile is applied to every
+generated boot header (the stock generic profile does not boot).
+cpu_reset_after_load is forced on so the board boots the new image, and
+the reset first clears the firmware's ISP request in HBN_RSV2, which
+survives resets and would otherwise keep the BootROM in ISP.
+A firmware that already starts with a BFNP boot header (the MCUboot
+factory image) uses the vendor RAW image type and uncompressed 256-byte
+writes, without the 16 padding bytes the vendor appends to 4 KiB-aligned
+images. The full factory range is erased and SHA-256 verified, while an
+all-FF tail is left erased rather than written.
+A failed operation exits nonzero: the vendor tool reports it only in its log.
+"""
+
+import sys
+import tempfile
+from pathlib import Path
+
+from bflb_mcu_tool.__main__ import run_main
+from core import bflb_mcu_tool as vendor_tool
+from libs import bflb_flash_select, bflb_utils
+from libs.bflb_configobj import BFConfigParser
+from libs.bflb_eflash_loader import BflbEflashLoader
+
+vendor_flash_get_size = BflbEflashLoader.flash_get_size
+vendor_cfg_get = BFConfigParser.get
+vendor_reset_cpu = BflbEflashLoader.reset_cpu
+vendor_flash_load = BflbEflashLoader.flash_load_main_process
+vendor_get_value = vendor_tool.get_value
+vendor_file_add_len = vendor_tool.file_add_len
+raw_boot_image = False
+
+FLASH_PROFILE = Path(__file__).resolve().parent / "flash" / "W25Q512JV_ef4020.conf"
+
+
+def has_boot_header(filename):
+    with open(filename, "rb") as f:
+        return f.read(4) == b"BFNP"
+
+
+def flash_get_size(jedec_id):
+    if jedec_id.lower() == "ef4020":
+        return 64 * 1024 * 1024
+    return vendor_flash_get_size(jedec_id)
+
+
+def cfg_get(self, section, key):
+    if (section, key) == ("LOAD_CFG", "cpu_reset_after_load"):
+        return "true"
+    if raw_boot_image:
+        # Bound uncompressed BFNP writes to 256-byte payloads.
+        if (section, key) == ("LOAD_CFG", "tx_size"):
+            return "264"
+        if (section, key) == ("FLASH_CFG", "decompress_write"):
+            return "false"
+    return vendor_cfg_get(self, section, key)
+
+
+def update_flash_cfg(chipname, chiptype, flash_id, file=None, create=False, section=None):
+    profile = BFConfigParser()
+    profile.read(str(FLASH_PROFILE))
+    cfg = BFConfigParser()
+    cfg.read(file)
+    for key in profile.options("FLASH_CFG"):
+        if cfg.has_option(section, key):
+            cfg.set(section, key, profile.get("FLASH_CFG", key))
+    cfg.write(file, "w+")
+    return True
+
+
+def reset_cpu(self, shakehand=0):
+    self.clear_boot_status(shakehand)
+    return vendor_reset_cpu(self)
+
+
+def get_value(args):
+    global raw_boot_image
+    values = vendor_get_value(args)
+    raw_boot_image = has_boot_header(values["img1_file"])
+    if raw_boot_image:
+        values["img_type"] = "RAW"
+    return values
+
+
+def file_add_len(filename, num):
+    if has_boot_header(filename):
+        return filename
+    return vendor_file_add_len(filename, num)
+
+
+def flash_load(self, filename, start_addr, erase=1, callback=None):
+    # Erase the complete factory region, but leave its all-FF tail erased.
+    # The caller still verifies the SHA-256 of the original full image.
+    if raw_boot_image and start_addr == 0 and erase == 1 and not self._flash2_select:
+        data = Path(filename).read_bytes()
+        prefix_len = min(len(data), (len(data.rstrip(b"\xff")) + 255) & ~255)
+        if 0 < prefix_len < len(data) - 4096 and len(data) <= self._flash_size:
+            if not self.flash_erase_main_process(start_addr, start_addr + len(data) - 1):
+                return False
+            bflb_utils.printf("Programming %d bytes; leaving %d erased tail bytes" %
+                              (prefix_len, len(data) - prefix_len))
+            with tempfile.NamedTemporaryFile(suffix=".bin") as prefix:
+                prefix.write(data[:prefix_len])
+                prefix.flush()
+                return vendor_flash_load(self, prefix.name, start_addr, 0, callback)
+    return vendor_flash_load(self, filename, start_addr, erase, callback)
+
+
+BflbEflashLoader.flash_get_size = staticmethod(flash_get_size)
+BFConfigParser.get = cfg_get
+BflbEflashLoader.reset_cpu = reset_cpu
+BflbEflashLoader.flash_load_main_process = flash_load
+bflb_flash_select.update_flash_cfg = update_flash_cfg
+vendor_tool.get_value = get_value
+vendor_tool.file_add_len = file_add_len
+
+if __name__ == "__main__":
+    run_main()
+    if bflb_utils.get_error_code() != "FFFF":
+        sys.exit(1)

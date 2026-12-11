@@ -1,0 +1,61 @@
+diff --git a/riscv/rv32_ram_units.c b/riscv/rv32_ram_units.c
+index 98c9da4..053c2b4 100644
+--- a/riscv/rv32_ram_units.c
++++ b/riscv/rv32_ram_units.c
+@@ -13,12 +13,12 @@
+ #define IWRAM_PAGES (0x8000 >> PAGE_SHIFT)
+ #define EWRAM_PAGES (0x40000 >> PAGE_SHIFT)
+ #define PAGE_COUNT (IWRAM_PAGES + EWRAM_PAGES)
+-#define PAGE_NODES 16384
+-#define REFS 65536
++#define PAGE_NODES GPSP_RV32_RAM_SCALE(16384)
++#define REFS GPSP_RV32_RAM_SCALE(65536)
+ #define STAGE_REFS 2048
+-#define PATCHES 8192
++#define PATCHES GPSP_RV32_RAM_SCALE(8192)
+ #define STAGE_PATCHES 256
+-#define COPY_BYTES (512 * 1024)
++#define COPY_BYTES GPSP_RV32_RAM_SCALE(512 * 1024)
+ #define NONE 0xffffu
+ 
+ /* Links hold a node index plus one, so zeroed memory is an empty list.
+diff --git a/riscv/rv32_ram_units.h b/riscv/rv32_ram_units.h
+index 869a8cc..f46ea16 100644
+--- a/riscv/rv32_ram_units.h
++++ b/riscv/rv32_ram_units.h
+@@ -10,6 +10,8 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++#include "../gpsp_config.h"
++
+ /* RAM translation units: the guest range and native code of each RAM block,
+  * so a code write can find the blocks it affects. A dropped unit stays
+  * dormant with a copy of its guest bytes; when the same bytes come back,
+@@ -17,8 +19,10 @@
+  * addresses are physical: 0x02000000 | (pc & 0x3ffff) or
+  * 0x03000000 | (pc & 0x7fff). */
+ 
+-#define GPSP_RV32_RAM_UNITS 4096
+-#define GPSP_RV32_RAM_LINKS 16384
++/* Table sizes follow the RAM translation cache (2048 KiB by default). */
++#define GPSP_RV32_RAM_SCALE(n) ((n) / (2048 / GPSP_RV32_RAM_CACHE_KIB))
++#define GPSP_RV32_RAM_UNITS GPSP_RV32_RAM_SCALE(4096)
++#define GPSP_RV32_RAM_LINKS GPSP_RV32_RAM_SCALE(16384)
+ #define GPSP_RV32_RAM_DIRTY 16
+ 
+ /* A guest key (pc | thumb) and a RAM cache offset. */
+diff --git a/sound.h b/sound.h
+index 3759cbe..47f243b 100644
+--- a/sound.h
++++ b/sound.h
+@@ -20,7 +20,9 @@
+ #ifndef SOUND_H
+ #define SOUND_H
+ 
++#ifndef BUFFER_SIZE
+ #define BUFFER_SIZE        (1 << 16)
++#endif
+ #define BUFFER_SIZE_MASK   (BUFFER_SIZE - 1)
+ 
+ /* Noise channel periods: positions stay below these for 15-bit and 7-bit

@@ -1,0 +1,19 @@
+diff --git a/drivers/flash/flash_bflb.c b/drivers/flash/flash_bflb.c
+index 6946ba33770..db089ba1a28 100644
+--- a/drivers/flash/flash_bflb.c
++++ b/drivers/flash/flash_bflb.c
+@@ -98,9 +98,12 @@ LOG_MODULE_REGISTER(flash_bflb, CONFIG_FLASH_LOG_LEVEL);
+ #define BFLB_HAS_32B		1
+ #endif
+ 
+-/* 'Roughly' x ms */
++/* 'Roughly' x ms at 320 MHz: the settle loops count CPU cycles, so these
++ * shrink as the core clock rises. The chip busy timeout covers a 400 ms
++ * worst-case sector erase up to the 640 MHz overclock.
++ */
+ #define BFLB_FLASH_CONTROLLER_BUSY_TIMEOUT	8
+-#define BFLB_FLASH_CHIP_BUSY_TIMEOUT		100
++#define BFLB_FLASH_CHIP_BUSY_TIMEOUT		1000
+ #define BFLB_FLASH_CHIP_RESET_TIMEOUT		50
+ #define BFLB_FLASH_1RMS				16000
+ #define BFLB_FLASH_1RUS				16

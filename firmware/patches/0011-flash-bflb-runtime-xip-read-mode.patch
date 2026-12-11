@@ -1,0 +1,44 @@
+--- a/drivers/flash/flash_bflb.c
++++ b/drivers/flash/flash_bflb.c
+@@ -1953,6 +1953,41 @@
+ 	irq_unlock(locker);
+ 
+ 	return (ret != 0 ? ret : rete);
++}
++
++/* Read or change the memory-mapped (XIP) read mode at runtime: SPI bus mode
++ * (2 = 1-1-4, 4 = 1-4-4), read command, dummy bytes and continuous-read mode
++ * byte (0 = off). The change goes through the same save/restore sequence as
++ * any flash operation, with interrupts locked.
++ */
++void flash_bflb_xip_read_get(const struct device *dev, uint8_t *spi_mode, uint8_t *command,
++			     uint8_t *dummy, uint8_t *contread)
++{
++	const struct flash_bflb_bank_data *data = dev->data;
++
++	*spi_mode = data->cfg.auto_spi_mode;
++	*command = data->cfg.cmd.auto_read;
++	*dummy = data->cfg.cmd.auto_read_dmycy;
++	*contread = data->cfg.cmd.contread_on;
++}
++
++__ramfunc int flash_bflb_xip_read_set(const struct device *dev, uint8_t spi_mode,
++				      uint8_t command, uint8_t dummy, uint8_t contread)
++{
++	struct flash_bflb_bank_data *data = dev->data;
++	unsigned int locker = irq_lock();
++	int ret = flash_bflb_save_xip_state(dev);
++
++	if (ret == 0) {
++		data->cfg.auto_spi_mode = spi_mode;
++		data->cfg.cmd.auto_read = command;
++		data->cfg.cmd.auto_read_dmycy = dummy;
++		data->cfg.cmd.contread_on = contread;
++	}
++	int rete = flash_bflb_restore_xip_state(data);
++
++	irq_unlock(locker);
++	return ret != 0 ? ret : rete;
+ }
+ 
+ 

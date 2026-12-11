@@ -1,0 +1,19 @@
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 5621f5b..49a82a8 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -1739,6 +1739,14 @@ void retro_run(void)
+       }
+    }
+ 
++   /* The frontend may ask for a frame without video. */
++   {
++      int av_enable;
++      if (environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_enable) &&
++          !(av_enable & 1))
++         skip_next_frame = 1;
++   }
++
+    /* If frameskip settings have changed, update
+     * frontend audio latency */
+    if (update_audio_latency)

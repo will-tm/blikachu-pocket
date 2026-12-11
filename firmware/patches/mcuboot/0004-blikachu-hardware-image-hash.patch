@@ -1,0 +1,33 @@
+diff --git a/boot/bootutil/src/bootutil_img_hash.c b/boot/bootutil/src/bootutil_img_hash.c
+index 9f92b932..2622a2c7 100644
+--- a/boot/bootutil/src/bootutil_img_hash.c
++++ b/boot/bootutil/src/bootutil_img_hash.c
+@@ -36,6 +36,12 @@
+ #include "mcuboot_config/mcuboot_config.h"
+ #include "bootutil/bootutil_log.h"
+ 
++#if defined(BLIKACHU_RECOVERY) && defined(MCUBOOT_SHA256) && \
++    !defined(MCUBOOT_ENC_IMAGES) && !defined(MCUBOOT_RAM_LOAD)
++#include "image_hash.h"
++#define BLIKACHU_FLASH_SHA256
++#endif
++
+ BOOT_LOG_MODULE_DECLARE(mcuboot);
+ 
+ #ifndef MCUBOOT_SIGN_PURE
+@@ -134,6 +140,15 @@ bootutil_img_hash(struct boot_loader_state *state,
+         return -1;
+     }
+ 
++#ifdef BLIKACHU_FLASH_SHA256
++    if (!seed || seed_len == 0) {
++        int hw_rc = blikachu_image_sha256(fap, sector_off, size, hash_result);
++        if (hw_rc != -ENOTSUP) {
++            return hw_rc;
++        }
++    }
++#endif
++
+     bootutil_sha_init(&sha_ctx);
+ 
+     /* in some cases (split image) the hash is seeded with data from

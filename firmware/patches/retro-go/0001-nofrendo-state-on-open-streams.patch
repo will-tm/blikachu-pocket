@@ -1,0 +1,96 @@
+diff --git a/retro-core/components/nofrendo/nes/state.c b/retro-core/components/nofrendo/nes/state.c
+index a9e4383d..0e4e90c3 100644
+--- a/retro-core/components/nofrendo/nes/state.c
++++ b/retro-core/components/nofrendo/nes/state.c
+@@ -118,9 +118,6 @@ static bool memory_zone_dirty(const void *ptr, size_t size)
+ 
+ int state_save(const char* fn)
+ {
+-   uint32 numberOfBlocks = 0;
+-   uint8 buffer[600];
+-   nes_t *machine = nes_getptr();
+    FILE *file;
+ 
+    if (!(file = fopen(fn, "wb")))
+@@ -131,6 +128,16 @@ int state_save(const char* fn)
+ 
+    MESSAGE_INFO("state_save: file '%s' opened.\n", fn);
+ 
++   return state_save_file(file);
++}
++
++
++int state_save_file(FILE *file)
++{
++   uint32 numberOfBlocks = 0;
++   uint8 buffer[600];
++   nes_t *machine = nes_getptr();
++
+    _fwrite("SNSS\x00\x00\x00\x05", 8);
+ 
+ 
+@@ -277,6 +284,8 @@ int state_save(const char* fn)
+    numberOfBlocks = swap32(numberOfBlocks);
+    _fwrite(&numberOfBlocks, 4);
+ 
++   /* A memory stream terminates its data at the position it is closed at. */
++   fseek(file, 0, SEEK_END);
+    fclose(file);
+ 
+    MESSAGE_INFO("state_save: Game saved!\n");
+@@ -292,9 +301,6 @@ _error:
+ 
+ int state_load(const char* fn)
+ {
+-   uint8 buffer[600];
+-
+-   nes_t *machine = nes_getptr();
+    FILE *file;
+ 
+    if (!(file = fopen(fn, "rb")))
+@@ -303,18 +309,28 @@ int state_load(const char* fn)
+        return -1; //goto _error;
+   }
+ 
++   return state_load_file(file);
++}
++
++
++int state_load_file(FILE *file)
++{
++   uint8 buffer[600];
++
++   nes_t *machine = nes_getptr();
++
+    _fread(buffer, 8);
+ 
+    if (memcmp(buffer, "SNSS", 4) != 0)
+    {
+-      MESSAGE_ERROR("state_load: file '%s' is not a save file.\n", fn);
++      MESSAGE_ERROR("state_load: not a save file.\n");
+       goto _error;
+    }
+ 
+    uint32 numberOfBlocks = swap32(*((uint32*)&buffer[4]));
+    uint32 nextBlock = 8;
+ 
+-   MESSAGE_INFO("state_load: file '%s' opened, blocks=%u.\n", fn, numberOfBlocks);
++   MESSAGE_INFO("state_load: blocks=%u.\n", numberOfBlocks);
+ 
+    for (uint32 blk = 0; blk < numberOfBlocks; blk++)
+    {
+diff --git a/retro-core/components/nofrendo/nes/state.h b/retro-core/components/nofrendo/nes/state.h
+index f5c0d40e..a0292682 100644
+--- a/retro-core/components/nofrendo/nes/state.h
++++ b/retro-core/components/nofrendo/nes/state.h
+@@ -23,5 +23,10 @@
+ 
+ #pragma once
+ 
++#include <stdio.h>
++
+ int state_load(const char *fn);
+ int state_save(const char *fn);
++/* Same formats on an open stream; both close `file`. */
++int state_load_file(FILE *file);
++int state_save_file(FILE *file);

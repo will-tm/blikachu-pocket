@@ -1,0 +1,264 @@
+From 8f687eb8e467aad98fe05e57a866412b9c2070cb Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:37:47 -0500
+Subject: [PATCH 07/11] hw/ssi: add the Bouffalo Lab BL61x SPI controller
+
+Master mode: chip select follows SPI_CONFIG.M_EN, frames of 1-4 bytes
+(byte order per BYTE_INV) go out at once and their received bytes queue
+in the 32-deep RX FIFO unless ignored. Interrupt status, mask, clear and
+enable bits and the FIFO DMA enables are kept.
+---
+ hw/ssi/Kconfig     |   3 +
+ hw/ssi/bflb_spi.c  | 222 +++++++++++++++++++++++++++++++++++++++++++++
+ hw/ssi/meson.build |   1 +
+ 3 files changed, 226 insertions(+)
+ create mode 100644 hw/ssi/bflb_spi.c
+
+diff --git a/hw/ssi/Kconfig b/hw/ssi/Kconfig
+index 1bd5646..9ee82ff 100644
+--- a/hw/ssi/Kconfig
++++ b/hw/ssi/Kconfig
+@@ -32,3 +32,6 @@ config PNV_SPI
+ config ALLWINNER_A10_SPI
+     bool
+     select SSI
++
++config BFLB_SPI
++    bool
+diff --git a/hw/ssi/bflb_spi.c b/hw/ssi/bflb_spi.c
+new file mode 100644
+index 0000000..ac143c0
+--- /dev/null
++++ b/hw/ssi/bflb_spi.c
+@@ -0,0 +1,222 @@
++/*
++ * Bouffalo Lab BL61x SPI controller (master).
++ *
++ * Chip select (GPIO output "cs", active low) is asserted while the master
++ * is enabled (SPI_CONFIG.M_EN). Each frame written to the TX FIFO (1-4
++ * bytes, least significant first unless BYTE_INV) goes out immediately;
++ * the bytes clocked back in queue as one frame in the RX FIFO unless
++ * RXD_IGNR_EN. The TX FIFO therefore always reports all slots free.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/fifo32.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "hw/ssi/ssi.h"
++#include "migration/vmstate.h"
++
++#define TYPE_BFLB_SPI "bflb.spi"
++OBJECT_DECLARE_SIMPLE_TYPE(BflbSpiState, BFLB_SPI)
++
++#define SPI_REGS        0x100
++#define SPI_FIFO_DEPTH  32
++
++#define R_CONFIG        (0x00 / 4)
++#define R_INT_STS       (0x04 / 4)
++#define R_BUS_BUSY      (0x08 / 4)
++#define R_FIFO_CONFIG_0 (0x80 / 4)
++#define R_FIFO_CONFIG_1 (0x84 / 4)
++#define R_FIFO_WDATA    (0x88 / 4)
++#define R_FIFO_RDATA    (0x8c / 4)
++
++#define CFG_M_EN        BIT(0)
++#define CFG_BYTE_INV    BIT(7)
++#define CFG_RXD_IGNR    BIT(8)
++
++#define INT_END         BIT(0)
++#define INT_TXF         BIT(1)
++#define INT_RXF         BIT(2)
++#define INT_STATUS      0x3f
++#define INT_MASK_SHIFT  8
++#define INT_CLR_SHIFT   16
++#define INT_EN_SHIFT    24
++
++#define FIFO0_TX_CLR    BIT(2)
++#define FIFO0_RX_CLR    BIT(3)
++
++struct BflbSpiState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mmio;
++    SSIBus *bus;
++    qemu_irq irq;
++    qemu_irq cs;
++    Fifo32 rx;
++    uint32_t regs[SPI_REGS / 4];
++    uint32_t sticky;    /* END until cleared */
++};
++
++static uint32_t spi_status(BflbSpiState *s)
++{
++    uint32_t fc1 = s->regs[R_FIFO_CONFIG_1];
++    uint32_t tx_th = (fc1 >> 16) & 0x1f;
++    uint32_t rx_th = (fc1 >> 24) & 0x1f;
++    uint32_t sts = s->sticky;
++
++    if (SPI_FIFO_DEPTH > tx_th) {
++        sts |= INT_TXF;
++    }
++    if (fifo32_num_used(&s->rx) > rx_th) {
++        sts |= INT_RXF;
++    }
++    return sts;
++}
++
++static void spi_update(BflbSpiState *s)
++{
++    uint32_t ctl = s->regs[R_INT_STS];
++    uint32_t mask = (ctl >> INT_MASK_SHIFT) & INT_STATUS;
++    uint32_t en = (ctl >> INT_EN_SHIFT) & INT_STATUS;
++
++    qemu_set_irq(s->irq, (spi_status(s) & ~mask & en) != 0);
++    qemu_set_irq(s->cs, !(s->regs[R_CONFIG] & CFG_M_EN));
++}
++
++static void spi_send_frame(BflbSpiState *s, uint32_t val)
++{
++    uint32_t cfg = s->regs[R_CONFIG];
++    unsigned len = ((cfg >> 2) & 3) + 1;
++    uint32_t in = 0;
++
++    for (unsigned i = 0; i < len; i++) {
++        unsigned b = (cfg & CFG_BYTE_INV) ? len - 1 - i : i;
++        uint32_t rx = ssi_transfer(s->bus, (val >> (8 * b)) & 0xff);
++
++        in |= (rx & 0xff) << (8 * b);
++    }
++    if (!(cfg & CFG_RXD_IGNR) && !fifo32_is_full(&s->rx)) {
++        fifo32_push(&s->rx, in);
++    }
++    s->sticky |= INT_END;
++}
++
++static uint64_t spi_read(void *opaque, hwaddr addr, unsigned size)
++{
++    BflbSpiState *s = opaque;
++    uint32_t val;
++
++    switch (addr / 4) {
++    case R_INT_STS:
++        return (s->regs[R_INT_STS] & ~INT_STATUS) | spi_status(s);
++    case R_BUS_BUSY:
++        return 0;
++    case R_FIFO_CONFIG_1:
++        return (s->regs[R_FIFO_CONFIG_1] & 0xffff0000) |
++               (fifo32_num_used(&s->rx) << 8) | SPI_FIFO_DEPTH;
++    case R_FIFO_RDATA:
++        val = fifo32_is_empty(&s->rx) ? 0 : fifo32_pop(&s->rx);
++        spi_update(s);
++        return val;
++    default:
++        return s->regs[addr / 4];
++    }
++}
++
++static void spi_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    BflbSpiState *s = opaque;
++
++    switch (addr / 4) {
++    case R_BUS_BUSY:
++    case R_FIFO_RDATA:
++        break;
++    case R_INT_STS:
++        s->sticky &= ~((val >> INT_CLR_SHIFT) & INT_STATUS);
++        s->regs[R_INT_STS] = val & ~(INT_STATUS | (INT_STATUS << INT_CLR_SHIFT));
++        break;
++    case R_FIFO_CONFIG_0:
++        if (val & FIFO0_RX_CLR) {
++            fifo32_reset(&s->rx);
++        }
++        s->regs[R_FIFO_CONFIG_0] = val & ~(FIFO0_TX_CLR | FIFO0_RX_CLR);
++        break;
++    case R_FIFO_WDATA:
++        spi_send_frame(s, val);
++        break;
++    default:
++        s->regs[addr / 4] = val;
++        break;
++    }
++    spi_update(s);
++}
++
++static const MemoryRegionOps spi_ops = {
++    .read = spi_read,
++    .write = spi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++static void spi_realize(DeviceState *dev, Error **errp)
++{
++    BflbSpiState *s = BFLB_SPI(dev);
++
++    memory_region_init_io(&s->mmio, OBJECT(dev), &spi_ops, s, TYPE_BFLB_SPI,
++                          SPI_REGS);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mmio);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    qdev_init_gpio_out_named(dev, &s->cs, "cs", 1);
++    s->bus = ssi_create_bus(dev, "spi");
++    fifo32_create(&s->rx, SPI_FIFO_DEPTH);
++}
++
++static void spi_reset(DeviceState *dev)
++{
++    BflbSpiState *s = BFLB_SPI(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->sticky = 0;
++    fifo32_reset(&s->rx);
++    qemu_set_irq(s->cs, 1);
++}
++
++static const VMStateDescription vmstate_spi = {
++    .name = TYPE_BFLB_SPI,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, BflbSpiState, SPI_REGS / 4),
++        VMSTATE_UINT32(sticky, BflbSpiState),
++        VMSTATE_FIFO32(rx, BflbSpiState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void spi_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = spi_realize;
++    device_class_set_legacy_reset(dc, spi_reset);
++    dc->vmsd = &vmstate_spi;
++}
++
++static const TypeInfo spi_info = {
++    .name = TYPE_BFLB_SPI,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(BflbSpiState),
++    .class_init = spi_class_init,
++};
++
++static void spi_register_types(void)
++{
++    type_register_static(&spi_info);
++}
++
++type_init(spi_register_types)
+diff --git a/hw/ssi/meson.build b/hw/ssi/meson.build
+index 6afb1ea..fa0bfe8 100644
+--- a/hw/ssi/meson.build
++++ b/hw/ssi/meson.build
+@@ -13,3 +13,4 @@ system_ss.add(when: 'CONFIG_IMX', if_true: files('imx_spi.c'))
+ system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_spi_host.c'))
+ system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
+ system_ss.add(when: 'CONFIG_PNV_SPI', if_true: files('pnv_spi.c'))
++system_ss.add(when: 'CONFIG_BFLB_SPI', if_true: files('bflb_spi.c'))

@@ -1,0 +1,389 @@
+From 4b6e3d755b8e62f2651a06e902c342dbbbd07ae4 Mon Sep 17 00:00:00 2001
+From: will <will-tm@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 11:00:28 -0500
+Subject: [PATCH 03/11] hw/intc: add a Nuclei-style ECLIC
+
+Memory-mapped core-local interrupt controller: cliccfg (nlbits),
+clicinfo, mth and per-input clicintip/ie/attr/ctl bytes. Level and
+edge triggering, selective hardware vectoring and level/priority
+ranking from clicintctl. The controller reports its winner to the
+hart's CLIC interface.
+---
+ hw/intc/Kconfig               |   3 +
+ hw/intc/meson.build           |   1 +
+ hw/intc/riscv_eclic.c         | 293 ++++++++++++++++++++++++++++++++++
+ include/hw/intc/riscv_eclic.h |  39 +++++
+ 4 files changed, 336 insertions(+)
+ create mode 100644 hw/intc/riscv_eclic.c
+ create mode 100644 include/hw/intc/riscv_eclic.h
+
+diff --git a/hw/intc/Kconfig b/hw/intc/Kconfig
+index 9f456d7..14f78bb 100644
+--- a/hw/intc/Kconfig
++++ b/hw/intc/Kconfig
+@@ -66,6 +66,9 @@ config RX_ICU
+ config LOONGSON_LIOINTC
+     bool
+ 
++config RISCV_ECLIC
++    bool
++
+ config RISCV_ACLINT
+     bool
+ 
+diff --git a/hw/intc/meson.build b/hw/intc/meson.build
+index 96742df..dec3894 100644
+--- a/hw/intc/meson.build
++++ b/hw/intc/meson.build
+@@ -58,6 +58,7 @@ specific_ss.add(when: 'CONFIG_S390_FLIC', if_true: files('s390_flic.c'))
+ specific_ss.add(when: 'CONFIG_S390_FLIC_KVM', if_true: files('s390_flic_kvm.c'))
+ specific_ss.add(when: 'CONFIG_SH_INTC', if_true: files('sh_intc.c'))
+ specific_ss.add(when: 'CONFIG_RISCV_ACLINT', if_true: files('riscv_aclint.c'))
++specific_ss.add(when: 'CONFIG_RISCV_ECLIC', if_true: files('riscv_eclic.c'))
+ specific_ss.add(when: 'CONFIG_RISCV_APLIC', if_true: files('riscv_aplic.c'))
+ specific_ss.add(when: 'CONFIG_RISCV_IMSIC', if_true: files('riscv_imsic.c'))
+ specific_ss.add(when: 'CONFIG_SIFIVE_PLIC', if_true: files('sifive_plic.c'))
+diff --git a/hw/intc/riscv_eclic.c b/hw/intc/riscv_eclic.c
+new file mode 100644
+index 0000000..9ffdde7
+--- /dev/null
++++ b/hw/intc/riscv_eclic.c
+@@ -0,0 +1,293 @@
++/*
++ * Nuclei-style enhanced core-local interrupt controller (ECLIC).
++ *
++ * Register map (byte addressable):
++ *   0x0000  cliccfg   nlbits in bits 4:1
++ *   0x0004  clicinfo  number of inputs (12:0), version (20:13),
++ *                     clicintctlbits (24:21)
++ *   0x0008  mth       machine-mode threshold in bits 31:24
++ *   0x1000 + 4 * n    clicintip, clicintie, clicintattr, clicintctl
++ *
++ * clicintattr: bit 0 selective hardware vectoring, bits 2:1 trigger
++ * (0 level, 1 rising edge, 2 or 3 falling edge).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/intc/riscv_eclic.h"
++#include "migration/vmstate.h"
++
++#define ECLIC_CTLBITS 8
++#define ECLIC_ATTR_SHV 0x01
++#define ECLIC_ATTR_TRIG_MASK 0x06
++#define ECLIC_ATTR_TRIG_FALLING 0x04
++
++static int eclic_level(RISCVECLICState *s, int irq)
++{
++    int nlbits = MIN((s->cliccfg >> 1) & 0xf, ECLIC_CTLBITS);
++    uint8_t low = 0xff >> nlbits;
++
++    return (s->ctl[irq] & ~low) | low;
++}
++
++/* Highest clicintctl wins; equal values go to the higher input number. */
++static int eclic_best(void *opaque, int *level, bool *shv)
++{
++    RISCVECLICState *s = opaque;
++    int best = -1;
++
++    for (int i = 0; i < s->num_irqs; i++) {
++        if ((s->ip[i] & s->ie[i] & 1) &&
++            (best < 0 || s->ctl[i] >= s->ctl[best])) {
++            best = i;
++        }
++    }
++    if (best >= 0) {
++        *level = eclic_level(s, best);
++        *shv = s->attr[best] & ECLIC_ATTR_SHV;
++    }
++    return best;
++}
++
++static void eclic_update(RISCVECLICState *s)
++{
++    if (s->cpu) {
++        riscv_cpu_clic_update(&s->cpu->env);
++    }
++}
++
++static void eclic_claim(void *opaque, int irq)
++{
++    RISCVECLICState *s = opaque;
++
++    if (s->attr[irq] & ECLIC_ATTR_TRIG_MASK) {
++        s->ip[irq] = 0;
++        eclic_update(s);
++    }
++}
++
++static int eclic_threshold(void *opaque)
++{
++    RISCVECLICState *s = opaque;
++
++    return s->mth;
++}
++
++static void eclic_set_irq(void *opaque, int irq, int level)
++{
++    RISCVECLICState *s = opaque;
++    uint8_t old = s->line[irq];
++
++    s->line[irq] = level != 0;
++    if (s->attr[irq] & ECLIC_ATTR_TRIG_MASK) {
++        bool falling = s->attr[irq] & ECLIC_ATTR_TRIG_FALLING;
++
++        if (falling ? (old && !level) : (!old && level)) {
++            s->ip[irq] = 1;
++        }
++    } else {
++        s->ip[irq] = s->line[irq];
++    }
++    eclic_update(s);
++}
++
++static uint8_t eclic_read8(RISCVECLICState *s, hwaddr addr)
++{
++    if (addr >= 0x1000) {
++        int irq = (addr - 0x1000) / 4;
++
++        if (irq >= s->num_irqs) {
++            return 0;
++        }
++        switch (addr & 3) {
++        case 0:
++            return s->ip[irq];
++        case 1:
++            return s->ie[irq];
++        case 2:
++            return s->attr[irq];
++        default:
++            return s->ctl[irq];
++        }
++    }
++    uint32_t info = s->num_irqs | (1u << 13) | (ECLIC_CTLBITS << 21);
++
++    switch (addr) {
++    case 0x0:
++        return s->cliccfg;
++    case 0x4 ... 0x7:
++        return info >> (8 * (addr - 4));
++    case 0xb:
++        return s->mth;
++    default:
++        return 0;
++    }
++}
++
++static void eclic_write8(RISCVECLICState *s, hwaddr addr, uint8_t val)
++{
++    if (addr >= 0x1000) {
++        int irq = (addr - 0x1000) / 4;
++
++        if (irq >= s->num_irqs) {
++            return;
++        }
++        switch (addr & 3) {
++        case 0:
++            /* A level-triggered input's pending bit follows its line. */
++            if (s->attr[irq] & ECLIC_ATTR_TRIG_MASK) {
++                s->ip[irq] = val & 1;
++            }
++            break;
++        case 1:
++            s->ie[irq] = val & 1;
++            break;
++        case 2:
++            s->attr[irq] = val & 0xc7;
++            if (!(s->attr[irq] & ECLIC_ATTR_TRIG_MASK)) {
++                s->ip[irq] = s->line[irq];
++            }
++            break;
++        default:
++            s->ctl[irq] = val;
++            break;
++        }
++        return;
++    }
++    switch (addr) {
++    case 0x0:
++        s->cliccfg = val & 0x1e;
++        break;
++    case 0xb:
++        s->mth = val;
++        break;
++    default:
++        break;
++    }
++}
++
++static uint64_t eclic_read(void *opaque, hwaddr addr, unsigned size)
++{
++    RISCVECLICState *s = opaque;
++    uint64_t val = 0;
++
++    for (unsigned i = 0; i < size; i++) {
++        val |= (uint64_t)eclic_read8(s, addr + i) << (8 * i);
++    }
++    return val;
++}
++
++static void eclic_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
++{
++    RISCVECLICState *s = opaque;
++
++    for (unsigned i = 0; i < size; i++) {
++        eclic_write8(s, addr + i, val >> (8 * i));
++    }
++    eclic_update(s);
++}
++
++static const MemoryRegionOps eclic_ops = {
++    .read = eclic_read,
++    .write = eclic_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++    .impl = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++static void eclic_realize(DeviceState *dev, Error **errp)
++{
++    RISCVECLICState *s = RISCV_ECLIC(dev);
++
++    if (s->num_irqs == 0 || s->num_irqs > RISCV_ECLIC_MAX_IRQS) {
++        error_setg(errp, "num-irqs must be 1..%d", RISCV_ECLIC_MAX_IRQS);
++        return;
++    }
++    memory_region_init_io(&s->mmio, OBJECT(dev), &eclic_ops, s,
++                          TYPE_RISCV_ECLIC, 0x10000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mmio);
++    qdev_init_gpio_in(dev, eclic_set_irq, s->num_irqs);
++
++    s->iface.best = eclic_best;
++    s->iface.claim = eclic_claim;
++    s->iface.threshold = eclic_threshold;
++    s->iface.opaque = s;
++}
++
++static void eclic_reset(DeviceState *dev)
++{
++    RISCVECLICState *s = RISCV_ECLIC(dev);
++
++    s->cliccfg = 0;
++    s->mth = 0;
++    memset(s->ip, 0, sizeof(s->ip));
++    memset(s->ie, 0, sizeof(s->ie));
++    memset(s->attr, 0, sizeof(s->attr));
++    memset(s->ctl, 0, sizeof(s->ctl));
++    for (int i = 0; i < s->num_irqs; i++) {
++        s->ip[i] = s->line[i];
++    }
++}
++
++static const Property eclic_properties[] = {
++    DEFINE_PROP_UINT32("num-irqs", RISCVECLICState, num_irqs, 80),
++};
++
++static const VMStateDescription vmstate_eclic = {
++    .name = TYPE_RISCV_ECLIC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(cliccfg, RISCVECLICState),
++        VMSTATE_UINT8(mth, RISCVECLICState),
++        VMSTATE_UINT8_ARRAY(ip, RISCVECLICState, RISCV_ECLIC_MAX_IRQS),
++        VMSTATE_UINT8_ARRAY(ie, RISCVECLICState, RISCV_ECLIC_MAX_IRQS),
++        VMSTATE_UINT8_ARRAY(attr, RISCVECLICState, RISCV_ECLIC_MAX_IRQS),
++        VMSTATE_UINT8_ARRAY(ctl, RISCVECLICState, RISCV_ECLIC_MAX_IRQS),
++        VMSTATE_UINT8_ARRAY(line, RISCVECLICState, RISCV_ECLIC_MAX_IRQS),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void eclic_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = eclic_realize;
++    device_class_set_legacy_reset(dc, eclic_reset);
++    device_class_set_props(dc, eclic_properties);
++    dc->vmsd = &vmstate_eclic;
++}
++
++static const TypeInfo eclic_info = {
++    .name = TYPE_RISCV_ECLIC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(RISCVECLICState),
++    .class_init = eclic_class_init,
++};
++
++static void eclic_register_types(void)
++{
++    type_register_static(&eclic_info);
++}
++
++type_init(eclic_register_types)
++
++DeviceState *riscv_eclic_create(hwaddr base, RISCVCPU *cpu, uint32_t num_irqs)
++{
++    DeviceState *dev = qdev_new(TYPE_RISCV_ECLIC);
++    RISCVECLICState *s = RISCV_ECLIC(dev);
++
++    qdev_prop_set_uint32(dev, "num-irqs", num_irqs);
++    s->cpu = cpu;
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
++    riscv_cpu_set_clic(&cpu->env, &s->iface);
++    return dev;
++}
+diff --git a/include/hw/intc/riscv_eclic.h b/include/hw/intc/riscv_eclic.h
+new file mode 100644
+index 0000000..84fb8f7
+--- /dev/null
++++ b/include/hw/intc/riscv_eclic.h
+@@ -0,0 +1,39 @@
++/*
++ * Nuclei-style enhanced core-local interrupt controller (ECLIC), as used by
++ * the XuanTie E907 in Bouffalo BL616/BL618.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_INTC_RISCV_ECLIC_H
++#define HW_INTC_RISCV_ECLIC_H
++
++#include "hw/core/sysbus.h"
++#include "target/riscv/cpu.h"
++
++#define TYPE_RISCV_ECLIC "riscv.eclic"
++OBJECT_DECLARE_SIMPLE_TYPE(RISCVECLICState, RISCV_ECLIC)
++
++#define RISCV_ECLIC_MAX_IRQS 256
++
++struct RISCVECLICState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion mmio;
++    RISCVCPU *cpu;
++    RISCVCLICInterface iface;
++
++    uint32_t num_irqs;
++    uint8_t cliccfg;
++    uint8_t mth;
++    uint8_t ip[RISCV_ECLIC_MAX_IRQS];
++    uint8_t ie[RISCV_ECLIC_MAX_IRQS];
++    uint8_t attr[RISCV_ECLIC_MAX_IRQS];
++    uint8_t ctl[RISCV_ECLIC_MAX_IRQS];
++    uint8_t line[RISCV_ECLIC_MAX_IRQS];
++};
++
++/* Create the controller at base, wired to cpu; inputs are its GPIO lines. */
++DeviceState *riscv_eclic_create(hwaddr base, RISCVCPU *cpu, uint32_t num_irqs);
++
++#endif

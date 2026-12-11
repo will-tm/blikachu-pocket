@@ -1,0 +1,7 @@
+# Patched QEMU checkout and its build output (patches/ is tracked)
+/qemu-src/
+# Test images, logs and working copies of flash images
+/.work/
+/.state/
+__pycache__/
+.venv/
