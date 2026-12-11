@@ -1,0 +1,66 @@
+version: 2.1
+
+# The setup half of every pipeline: which workflows of .circleci/continue.yml
+# run, from the files the push changed. On main they are compared with the
+# commit before the push, elsewhere with main. A v* tag builds the firmware and
+# publishes the release. The build image's tag is the first twelve hex digits
+# of utils/ci/Dockerfile's SHA-256; a push changing the Dockerfile builds and
+# publishes that image first.
+
+setup: true
+
+orbs:
+  continuation: circleci/continuation@1
+
+jobs:
+  setup:
+    docker:
+      - image: cimg/base:current
+    resource_class: small
+    steps:
+      - checkout
+      - run:
+          name: What this push changed
+          environment:
+            BASE_REVISION: << pipeline.git.base_revision >>
+          command: |
+            image=willtm/blikachu-build:$(sha256sum utils/ci/Dockerfile | cut -c1-12)
+            firmware=false pcb=false build_image=false release=false
+            if [ -n "${CIRCLE_TAG:-}" ]; then
+              case "$CIRCLE_TAG" in v*) firmware=true release=true ;; esac
+              changed=""
+            else
+              git fetch --quiet origin main
+              if [ "$CIRCLE_BRANCH" = main ] && [ -n "$BASE_REVISION" ] &&
+                 git cat-file -e "$BASE_REVISION^{commit}" 2>/dev/null &&
+                 git merge-base --is-ancestor "$BASE_REVISION" HEAD; then
+                base=$BASE_REVISION
+              elif [ "$CIRCLE_BRANCH" = main ]; then
+                base=$(git rev-parse HEAD~1 2>/dev/null || git hash-object -t tree /dev/null)
+              else
+                base=$(git merge-base origin/main HEAD)
+              fi
+              changed=$(git diff --name-only "$base" HEAD)
+              echo "changed since $base:"; printf '  %s\n' $changed
+            fi
+            for f in $changed; do
+              case "$f" in
+                utils/ci/Dockerfile) build_image=true firmware=true ;;
+                firmware/*|.circleci/*|utils/ci/*) firmware=true ;;
+                hardware/pcb-3d.png) ;;
+                hardware/*) pcb=true ;;
+              esac
+            done
+            printf '{"image":"%s","build-image":%s,"firmware":%s,"pcb":%s,"release":%s}\n' \
+              "$image" "$build_image" "$firmware" "$pcb" "$release" | tee /tmp/parameters.json
+      - continuation/continue:
+          configuration_path: .circleci/continue.yml
+          parameters: /tmp/parameters.json
+
+workflows:
+  setup:
+    jobs:
+      - setup:
+          filters:
+            tags:
+              only: /.*/

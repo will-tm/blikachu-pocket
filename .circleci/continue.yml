@@ -1,0 +1,207 @@
+version: 2.1
+
+# The jobs, continued from .circleci/config.yml with these parameters.
+#
+# Contexts (will-tm organization):
+#   docker-hub  DOCKERHUB_USER, DOCKERHUB_TOKEN: push willtm/blikachu-build
+#   github      GITHUB_TOKEN (contents: write on this repository): publish
+#               the release on a v* tag, commit the refreshed PCB render
+
+parameters:
+  image:
+    description: The build image, willtm/blikachu-build:<Dockerfile hash>.
+    type: string
+    default: ""
+  build-image:
+    description: utils/ci/Dockerfile changed; build and publish the image first.
+    type: boolean
+    default: false
+  firmware:
+    type: boolean
+    default: false
+  pcb:
+    type: boolean
+    default: false
+  release:
+    description: A v* tag; publish the firmware as its GitHub release.
+    type: boolean
+    default: false
+
+executors:
+  build:
+    docker:
+      - image: << pipeline.parameters.image >>
+    resource_class: large
+    environment:
+      CCACHE_DIR: /root/.ccache
+      CCACHE_MAXSIZE: 1G
+
+jobs:
+  # The build image, built when its tag is not on Docker Hub yet. Over stdin,
+  # with no build context: the Dockerfile needs none. No provenance, so the
+  # tag is a single image manifest.
+  image:
+    machine:
+      image: ubuntu-2404:current
+    resource_class: medium
+    environment:
+      IMAGE: << pipeline.parameters.image >>
+    steps:
+      - checkout
+      - run:
+          name: Look for << pipeline.parameters.image >> on Docker Hub
+          command: |
+            # The repository is public: look anonymously.
+            repo=${IMAGE%%:*}; tag=${IMAGE#*:}
+            curl -fsS -o /tmp/token.json \
+              "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull"
+            token=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])' < /tmp/token.json)
+            status=$(curl -sS -o /dev/null -w '%{http_code}' -I -H "Authorization: Bearer $token" \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json' \
+              "https://registry-1.docker.io/v2/$repo/manifests/$tag")
+            case $status in
+              200) echo "$IMAGE is already on Docker Hub"; circleci-agent step halt ;;
+              404) echo "$IMAGE is not on Docker Hub yet" ;;
+              *) echo "Docker Hub answered $status for $IMAGE"; exit 1 ;;
+            esac
+      - run:
+          name: Log in to Docker Hub
+          command: |
+            [ -n "${DOCKERHUB_USER:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ] \
+              || { echo "the docker-hub context has no DOCKERHUB_USER or DOCKERHUB_TOKEN"; exit 1; }
+            echo "logging in as $DOCKERHUB_USER (token ${#DOCKERHUB_TOKEN} characters)"
+            echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USER" --password-stdin
+      - run:
+          name: Build and push << pipeline.parameters.image >>
+          no_output_timeout: 30m
+          command: docker buildx build --tag "$IMAGE" --provenance=false --push - < utils/ci/Dockerfile
+
+  firmware:
+    executor: build
+    steps:
+      - checkout
+      # The west workspace (deps/, blobs included) at the pinned revisions;
+      # utils/ci/firmware.sh resets what an earlier build patched.
+      - restore_cache:
+          keys:
+            - west-v1-{{ checksum "firmware/west.yml" }}
+      - restore_cache:
+          keys:
+            - pip-v1-{{ checksum "firmware/requirements.txt" }}
+      - restore_cache:
+          keys:
+            - ccache-v1-{{ .Branch }}-
+            - ccache-v1-
+      - run:
+          name: Build
+          no_output_timeout: 30m
+          command: utils/ci/firmware.sh
+      - run:
+          name: ccache
+          command: ccache -s
+      - save_cache:
+          key: west-v1-{{ checksum "firmware/west.yml" }}
+          paths:
+            - firmware/deps
+      - save_cache:
+          key: pip-v1-{{ checksum "firmware/requirements.txt" }}
+          paths:
+            - /root/.cache/pip
+      - save_cache:
+          key: ccache-v1-{{ .Branch }}-{{ .Revision }}
+          paths:
+            - /root/.ccache
+      - store_artifacts:
+          path: firmware/out
+          destination: firmware
+      - persist_to_workspace:
+          root: firmware
+          paths: [out]
+
+  # The tag's GitHub release, which the handheld's Settings > Update installs.
+  # A re-pushed tag replaces the release's files.
+  release:
+    executor: build
+    resource_class: small
+    steps:
+      - attach_workspace:
+          at: /tmp/firmware
+      - run:
+          name: Publish << pipeline.git.tag >>
+          command: |
+            export GH_TOKEN="$GITHUB_TOKEN"
+            repo="$CIRCLE_PROJECT_USERNAME/$CIRCLE_PROJECT_REPONAME"
+            cd /tmp/firmware/out
+            files="firmware.bin firmware.uf2 factory-pikachu.bin factory-hello-kitty.bin"
+            if gh release view "$CIRCLE_TAG" --repo "$repo" > /dev/null 2>&1; then
+              gh release upload "$CIRCLE_TAG" $files --repo "$repo" --clobber
+            else
+              gh release create "$CIRCLE_TAG" $files --repo "$repo" --title "$CIRCLE_TAG" --generate-notes
+            fi
+
+  # A 3D render of the board with kicad-cli (KiCad's image, 3D models
+  # included). On main, the refreshed hardware/pcb-3d.png that the README shows
+  # is committed back; the commit skips CI.
+  pcb-render:
+    docker:
+      - image: ghcr.io/kicad/kicad:nightly-full
+        user: root
+    resource_class: medium
+    steps:
+      - checkout
+      - run:
+          name: Render
+          command: |
+            kicad-cli pcb render --output hardware/pcb-3d.png \
+              --width 1600 --height 1200 --quality high --floor --rotate '-30,0,-45' \
+              hardware/blikachu-pocket.kicad_pcb
+      - store_artifacts:
+          path: hardware/pcb-3d.png
+      - run:
+          name: Commit the refreshed render
+          command: |
+            [ "$CIRCLE_BRANCH" = main ] || { echo "not main: artifact only"; exit 0; }
+            git add hardware/pcb-3d.png
+            if git diff --staged --quiet; then echo "render unchanged"; exit 0; fi
+            git -c user.name="circleci[bot]" -c user.email="circleci@users.noreply.github.com" \
+              commit -m "ci: refresh bl618 PCB 3D render [skip ci]"
+            git push "https://x-access-token:$GITHUB_TOKEN@github.com/$CIRCLE_PROJECT_USERNAME/$CIRCLE_PROJECT_REPONAME.git" HEAD:main
+
+workflows:
+  firmware:
+    when:
+      and:
+        - << pipeline.parameters.firmware >>
+        - not: << pipeline.parameters.build-image >>
+    jobs:
+      - firmware: &all-refs
+          filters:
+            tags:
+              only: /.*/
+      - release: &release
+          requires: [firmware]
+          context: github
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+  # The Dockerfile changed: publish the image, then build in it.
+  firmware-new-image:
+    when:
+      and:
+        - << pipeline.parameters.firmware >>
+        - << pipeline.parameters.build-image >>
+    jobs:
+      - image:
+          context: docker-hub
+          <<: *all-refs
+      - firmware:
+          requires: [image]
+          <<: *all-refs
+      - release: *release
+  pcb:
+    when: << pipeline.parameters.pcb >>
+    jobs:
+      - pcb-render:
+          context: github

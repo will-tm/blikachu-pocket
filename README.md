@@ -7,8 +7,7 @@
 **A Game Boy, NES and SNES handheld inside a Pocket Pikachu: a replacement BL618 board and Zephyr firmware for the
 Nintendo MPG-001 shell.**
 
-[![Firmware build](https://github.com/will-tm/blikachu-pocket/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/will-tm/blikachu-pocket/actions/workflows/build.yml)
-[![PCB render](https://github.com/will-tm/blikachu-pocket/actions/workflows/pcb-render.yml/badge.svg?branch=main)](https://github.com/will-tm/blikachu-pocket/actions/workflows/pcb-render.yml)
+[![CircleCI](https://dl.circleci.com/status-badge/img/gh/will-tm/blikachu-pocket/tree/main.svg?style=shield)](https://dl.circleci.com/status-badge/redirect/gh/will-tm/blikachu-pocket/tree/main)
 [![Zephyr](https://img.shields.io/badge/Zephyr-v4.5.0-7929d2)](firmware/west.yml)
 [![KiCad](https://img.shields.io/badge/KiCad-10-314cb0?logo=kicad&logoColor=white)](hardware/blikachu-pocket.kicad_pro)
 
@@ -121,8 +120,9 @@ brightness move to the shell. Remote play exposes all twelve SNES buttons.
 - [Firmware development notes](firmware/CLAUDE.md): pin assignments, scheduling and memory constraints, Zephyr
   patches.
 
-GitHub Actions builds the firmware and renders the PCB in 3D on hardware changes. The render above is refreshed on
-pushes to `main`; pull requests get a preview artifact.
+CircleCI builds the firmware in a custom image (`utils/ci/Dockerfile`, published as `willtm/blikachu-build`) and
+renders the PCB in 3D on hardware changes. The render above is refreshed on pushes to `main`; other branches get it
+as an artifact. A `v*` tag publishes the firmware as a GitHub release.
 
 ## Disclaimers
 
